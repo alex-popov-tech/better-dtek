@@ -6,7 +6,8 @@
  * the SvelteKit application for reading cached data.
  *
  * Redis Keys:
- *   dtek:data:{region}  - Per-region cached data (TTL: 24h, refreshed every 20min)
+ *   dtek:data:{region}  - Per-region cached data, gzipped JSON (TTL: 24h, refreshed every 20min).
+ *                         Read and write it through src/lib/server/kv/codec.ts.
  *   dtek:meta           - Last refresh metadata
  *
  * The same database also holds public dashboards (no TTL), see

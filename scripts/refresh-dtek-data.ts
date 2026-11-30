@@ -35,6 +35,7 @@ import {
 	type HourlySchedule,
 } from '../src/lib/types/dtek-cache.js';
 import type { ScheduleStatus, ScheduleRange } from '../src/lib/types/dtek.js';
+import { encodeRegionData } from '../src/lib/server/kv/codec.js';
 
 // -----------------------------------------------------------------------------
 // Validation
@@ -438,7 +439,7 @@ async function main(): Promise<void> {
 		for (const region of regionsToProcess) {
 			console.log(`${region.toUpperCase()}...`);
 			const data = await withRetry(() => extractRegion(context, region), 10);
-			await redis.set(dtekDataKey(region), JSON.stringify(data), 'EX', DTEK_CACHE_TTL);
+			await redis.set(dtekDataKey(region), encodeRegionData(data), 'EX', DTEK_CACHE_TTL);
 			extractedData[region] = data;
 			console.log(`  OK: ${data.cities.length} cities, updated ${data.updateFact}`);
 		}
