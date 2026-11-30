@@ -66,7 +66,8 @@ Named, server-stored address lists with a short permanent URL (`/<id>`). Anyone 
 ### Data Pipeline (`scripts/`, `.github/workflows/`)
 
 - **refresh-dtek-data.ts** - Playwright script extracts DTEK data, stores in Redis
-- **refresh-dtek-data.yml** - GitHub Action runs extraction every 20 minutes
+- **notify-telegram.ts** - Posts one address's outage changes to Telegram; last posted status lives in Redis (`notify:last:…` in GitHub Actions, `notify-dev:last:…` elsewhere, no TTL). Logic in `src/lib/server/notify/outage.ts`
+- **refresh-dtek-data.yml** - GitHub Action runs extraction every 20 minutes, then the notify step
 
 ### Client-Side Stores (`src/lib/stores/`)
 
