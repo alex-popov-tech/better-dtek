@@ -12,7 +12,7 @@ export const GET: RequestHandler = async ({ url }) => {
 	const validation = validateQuery(url, statusQuerySchema);
 	if (!validation.ok) return validation.error.response;
 
-	const { region, city, street } = validation.value;
+	const { region, city, street, building } = validation.value;
 
 	const start = Date.now();
 	console.log(`[API] GET /api/status region=${region} city=${city} street=${street}`);
@@ -47,11 +47,24 @@ export const GET: RequestHandler = async ({ url }) => {
 		);
 	}
 
+	// With ?building= only that building is returned. An unknown building is a 404,
+	// so a caller never mistakes it for "no outage".
+	if (building !== undefined && !Object.hasOwn(response.data, building)) {
+		return json(
+			{ error: 'BUILDING_NOT_FOUND', message: 'Будинок не знайдено на цій вулиці' },
+			{ status: 404, headers: { 'Cache-Control': 'private, no-store, must-revalidate' } }
+		);
+	}
+	const rawBuildings =
+		building !== undefined
+			? ([[building, response.data[building]]] as const)
+			: Object.entries(response.data);
+
 	// Transform buildings and collect groups
 	const buildings: Record<string, BuildingStatus> = {};
 	const groupIds = new Set<string>();
 
-	for (const [num, raw] of Object.entries(response.data)) {
+	for (const [num, raw] of rawBuildings) {
 		const status = transformBuildingStatus(raw);
 		buildings[num] = status;
 		if (status.group) groupIds.add(status.group);

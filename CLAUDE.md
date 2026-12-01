@@ -88,7 +88,7 @@ Named, server-stored address lists with a short permanent URL (`/<id>`). Anyone 
 
 - `GET /api/cities` - List all cities
 - `GET /api/streets?city=` - Streets for a city
-- `GET /api/status?city=&street=` - Building statuses with schedules
+- `GET /api/status?region=&city=&street=[&building=]` - Building statuses with schedules; `building` narrows the response to one building (404 if it is not on the street)
 - `POST /api/dashboards` - Create a dashboard
 - `GET|PATCH /api/dashboards/[id]` - Read / rename
 - `POST /api/dashboards/[id]/addresses`, `PUT|DELETE /api/dashboards/[id]/addresses/[addressId]` - Edit addresses

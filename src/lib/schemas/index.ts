@@ -58,6 +58,8 @@ export const statusQuerySchema = z.object({
 	region: regionCodeSchema,
 	city: z.string().min(1, "Параметр city обов'язковий"),
 	street: z.string().min(1, "Параметр street обов'язковий"),
+	/** Optional: return only this building (and its group's schedule) */
+	building: z.string().min(1, 'Параметр building не може бути порожнім').optional(),
 });
 
 export type StatusQuery = z.infer<typeof statusQuerySchema>;
