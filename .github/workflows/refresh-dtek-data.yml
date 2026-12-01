@@ -57,22 +57,6 @@ jobs:
         env:
           REDIS_URL: ${{ secrets.REDIS_URL }}
 
-      # Posts only when the address status differs from the last posted one (kept in Redis).
-      # The address is stored as secrets because this repository is public.
-      - name: Notify Telegram on status change
-        id: notify
-        if: steps.refresh.outcome == 'success'
-        continue-on-error: true
-        run: npx tsx scripts/notify-telegram.ts
-        env:
-          REDIS_URL: ${{ secrets.REDIS_URL }}
-          DTEK_REGION: ${{ secrets.DTEK_REGION }}
-          DTEK_CITY: ${{ secrets.DTEK_CITY }}
-          DTEK_STREET: ${{ secrets.DTEK_STREET }}
-          DTEK_BUILDING: ${{ secrets.DTEK_BUILDING }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-
       - name: Upload artifacts
         if: always()
         uses: actions/upload-artifact@v4
