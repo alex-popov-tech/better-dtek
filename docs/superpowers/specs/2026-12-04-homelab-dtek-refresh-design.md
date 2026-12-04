@@ -55,8 +55,9 @@ Stack `dtek-refresh/` in the homelab repo:
   4. Sleep 20 min + random 0–3 min jitter after success; 60 min after a failure.
      Runs are sequential, so they never overlap. The first run starts right after
      container start.
-- Telegram: after 3 consecutive failures send one alert; send one "recovered" message on
-  the next success. Same bot as `deploy.sh`.
+- Telegram: a message on every failed run (with the streak length) and one "recovered"
+  message on the next success (changed from "after 3 failures" on 2026-12-04, so a streak
+  is visible while each failure waits 60 min). Same bot as `deploy.sh`.
 - Container: non-root `pwuser`, `shm_size: 1gb`, `mem_limit: 1g`,
   `restart: unless-stopped`, homelab network not needed (no inbound traffic, no Traefik
   labels).
@@ -67,7 +68,7 @@ Stack `dtek-refresh/` in the homelab repo:
 
 1. Deploy the stack; watch the first run in Loki (`{container="dtek-refresh"}`).
 2. Verify prod `/api/status` for a street in each region.
-3. After a clean day, delete `.github/workflows/refresh-dtek-data.yml`.
+3. Delete `.github/workflows/refresh-dtek-data.yml` (done 2026-12-04).
 
 ## Left to the builder
 

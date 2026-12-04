@@ -51,8 +51,8 @@ This is a SvelteKit application for tracking DTEK (Ukrainian power company) powe
 
 ### Server-Side DTEK Integration (`src/lib/server/dtek/`)
 
-- **DtekService** - Facade reading from Redis (Upstash; data refreshed by GitHub Action every 20min)
-- **client.ts** - HTTP client with cookie jar for real-time building status
+- **DtekService** - Facade reading from Redis (Upstash; data refreshed every ~20min by the homelab `dtek-refresh` stack)
+- **client.ts** - HTTP client with cookie jar for real-time building status; goes through the homelab `dtek-proxy` when `DTEK_PROXY_URL`/`DTEK_PROXY_SECRET` are set
 - **cache.ts** - Simple TTL cache for status responses
 
 ### Public Dashboards (`src/lib/server/dashboards/`)
@@ -63,10 +63,10 @@ Named, server-stored address lists with a short permanent URL (`/<id>`). Anyone 
 - **keys.ts** - Id generation and key prefix: `dashboard:` on Vercel production, `dashboard-dev:` everywhere else (local dev shares the production database)
 - **http.ts** - Shared response helpers for the API routes
 
-### Data Pipeline (`scripts/`, `.github/workflows/`)
+### Data Pipeline (`scripts/`)
 
 - **refresh-dtek-data.ts** - Playwright script extracts DTEK data, stores in Redis
-- **refresh-dtek-data.yml** - GitHub Action runs extraction every 20 minutes
+- Runs every ~20 minutes on the homelab (`dtek-refresh` stack in the homelab repo), which pulls this repo's `main` each cycle. DTEK's Imperva WAF blocks datacenter IPs and bans an IP that replays a session created on another IP, so the refresh and the live status calls (via `dtek-proxy`) both come from the home IP. See `docs/superpowers/specs/2026-12-04-homelab-dtek-refresh-design.md`
 
 ### Client-Side Stores (`src/lib/stores/`)
 
@@ -113,6 +113,6 @@ All UI text is in Ukrainian. Constants are in `src/lib/constants/ui-text.ts`.
 - SvelteKit + Svelte 5
 - Tailwind CSS + Skeleton Labs UI
 - Upstash Redis (via `REDIS_URL`, ioredis) for cached DTEK data and dashboards; eviction must stay off
-- Playwright (data extraction in GitHub Actions)
+- Playwright (data extraction on the homelab)
 - Vitest
 - Deployed to Vercel (Frankfurt region)

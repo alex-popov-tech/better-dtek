@@ -1,7 +1,7 @@
 /**
  * DtekService facade - high-level API for DTEK integration
  *
- * Reads pre-cached data from Vercel KV (populated by GitHub Action every 10min).
+ * Reads pre-cached data from Redis (populated every ~20min by the homelab dtek-refresh stack).
  * Only getStatus() still makes real-time HTTP calls to DTEK for building status.
  *
  * Features:
