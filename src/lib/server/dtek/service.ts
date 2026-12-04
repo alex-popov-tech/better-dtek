@@ -23,6 +23,7 @@ import { TtlCache } from './cache';
 import { naturalSort, naturalSortKeys } from '$lib/utils/natural-sort';
 import type { RegionCode } from '$lib/constants/regions';
 import { getDtekRegionData } from '$lib/server/kv/client';
+import { getDtekProxyEnv } from '$lib/server/env';
 import type { DtekCachedRegion } from '$lib/types/dtek-cache';
 
 // ============================================================================
@@ -127,6 +128,7 @@ export class DtekService {
 			updateFact: regionData.updateFact,
 			csrf: regionData.csrf,
 			cookies,
+			proxy: getDtekProxyEnv(),
 		});
 
 		if (!fetchResult.ok) {

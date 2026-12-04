@@ -11,6 +11,7 @@ import type { DtekStatusResponse, Result, NetworkError, ParseError } from '$lib/
 import { ok, err, networkError, parseError } from '$lib/types';
 import { dtekStatusResponseSchema } from '$lib/schemas';
 import { getRegionConfig, type RegionCode } from '$lib/constants/regions';
+import type { DtekProxyEnv } from '$lib/server/env';
 
 // URL generators
 export function getBaseUrl(region: RegionCode): string {
@@ -23,6 +24,11 @@ export function getTemplateUrl(region: RegionCode): string {
 
 export function getAjaxUrl(region: RegionCode): string {
 	return `${getBaseUrl(region)}/ua/ajax`;
+}
+
+/** The homelab dtek-proxy forwards /<region>/ua/ajax to that region's DTEK site */
+export function getProxiedAjaxUrl(proxy: DtekProxyEnv, region: RegionCode): string {
+	return `${proxy.url}/${region}/ua/ajax`;
 }
 
 export const USER_AGENT =
@@ -200,6 +206,8 @@ export interface FetchBuildingStatusesParams {
 	csrf: string;
 	/** Cookie jar with session cookies */
 	cookies: CookieJar;
+	/** Send the request through this forwarder instead of straight to DTEK */
+	proxy?: DtekProxyEnv | null;
 }
 
 /**
@@ -210,10 +218,11 @@ export interface FetchBuildingStatusesParams {
 export async function fetchBuildingStatuses(
 	params: FetchBuildingStatusesParams
 ): Promise<Result<DtekStatusResponse, NetworkError | ParseError>> {
-	const { region, city, street, updateFact, csrf, cookies } = params;
+	const { region, city, street, updateFact, csrf, cookies, proxy } = params;
 
-	// Generate URLs for this region
-	const ajaxUrl = getAjaxUrl(region);
+	// Generate URLs for this region. origin/referer stay DTEK's own: the proxy passes them on.
+	const ajaxUrl = proxy ? getProxiedAjaxUrl(proxy, region) : getAjaxUrl(region);
+	const via = proxy ? ' via proxy' : '';
 	const baseUrl = getBaseUrl(region);
 	const templateUrl = getTemplateUrl(region);
 
@@ -245,6 +254,7 @@ export async function fetchBuildingStatuses(
 				cookie: cookieHeader,
 				'cache-control': 'no-cache',
 				pragma: 'no-cache',
+				...(proxy && { 'x-proxy-secret': proxy.secret }),
 			},
 			body: body.toString(),
 			redirect: 'follow',
@@ -256,7 +266,7 @@ export async function fetchBuildingStatuses(
 
 		if (!response.ok) {
 			return err(
-				networkError(ajaxUrl, `DTEK API returned HTTP ${response.status}`, {
+				networkError(ajaxUrl, `DTEK API${via} returned HTTP ${response.status}`, {
 					httpStatus: response.status,
 				})
 			);
@@ -294,7 +304,7 @@ export async function fetchBuildingStatuses(
 		return ok(validationResult.data as DtekStatusResponse);
 	} catch (cause) {
 		return err(
-			networkError(ajaxUrl, 'Failed to fetch building statuses from DTEK', {
+			networkError(ajaxUrl, `Failed to fetch building statuses from DTEK${via}`, {
 				cause,
 			})
 		);

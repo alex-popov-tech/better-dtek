@@ -143,7 +143,9 @@ export const kvError = (message: string, cause?: unknown): KvError => ({
 export const errorToHttpStatus = (error: DtekError): number => {
 	switch (error.code) {
 		case 'NETWORK_ERROR':
-			return error.httpStatus ?? 503;
+			// Upstream answered with an error (DTEK or the proxy): never echo its status,
+			// a DTEK 403 reads as our own auth failure. No answer at all: unavailable.
+			return error.httpStatus !== undefined ? 502 : 503;
 		case 'PARSE_ERROR':
 			return 502; // Bad Gateway - upstream sent invalid response
 		case 'SESSION_ERROR':
