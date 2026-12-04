@@ -82,6 +82,14 @@ describe('getDtekProxyEnv()', () => {
 		).toEqual({ url: 'https://p.example.com', secret: 'abc' });
 	});
 
+	it('rejects a url that is not a bare origin, naming the value', () => {
+		for (const bad of ["https://p.example.com'", 'p.example.com', 'https://p.example.com/x']) {
+			expect(() => getDtekProxyEnv({ DTEK_PROXY_URL: bad, DTEK_PROXY_SECRET: 'abc' })).toThrow(
+				/DTEK_PROXY_URL must look like https:\/\/host/
+			);
+		}
+	});
+
 	it('throws when only one of the two is set', () => {
 		expect(() => getDtekProxyEnv({ DTEK_PROXY_URL: 'https://p.example.com' })).toThrow(
 			/must be set together/

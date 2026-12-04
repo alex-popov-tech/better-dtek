@@ -79,5 +79,13 @@ export function getDtekProxyEnv(env: NodeJS.ProcessEnv = process.env): DtekProxy
 			'Environment validation failed: DTEK_PROXY_URL and DTEK_PROXY_SECRET must be set together'
 		);
 	}
-	return { url: url.replace(/\/+$/, ''), secret };
+	// Must be a bare origin. A stray quote from shell escaping once made every call fail
+	// with an opaque fetch error, so name the bad value instead.
+	const base = url.replace(/\/+$/, '');
+	if (!/^https?:\/\/[a-z0-9.-]+(:\d+)?$/i.test(base)) {
+		throw new Error(
+			`Environment validation failed: DTEK_PROXY_URL must look like https://host, got ${JSON.stringify(url)}`
+		);
+	}
+	return { url: base, secret };
 }
