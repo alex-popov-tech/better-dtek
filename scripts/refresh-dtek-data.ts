@@ -12,16 +12,22 @@
  */
 
 import 'dotenv/config';
-import { mkdirSync, writeFileSync } from 'fs';
+import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { z } from 'zod';
-import { chromium, type BrowserContext } from 'playwright';
+import { chromium, type BrowserContext, type Page } from 'playwright';
 import Redis from 'ioredis';
+import {
+	ImpervaBlockError,
+	detectImpervaBlock,
+	userAgentFor,
+	withRetry,
+} from './refresh-guards.js';
 
-// Artifacts directory for screenshots, videos, and data
+// Artifacts: one directory per run, holding the extracted data and, for every failed
+// attempt, a screenshot and the HTML the page showed. Only the newest runs are kept.
 const ARTIFACTS_DIR = 'artifacts';
-const SCREENSHOTS_DIR = `${ARTIFACTS_DIR}/screenshots`;
-const VIDEOS_DIR = `${ARTIFACTS_DIR}/videos`;
-const DATA_FILE = `${ARTIFACTS_DIR}/extracted-data.json`;
+const RUNS_DIR = `${ARTIFACTS_DIR}/runs`;
+const RUNS_TO_KEEP = 20;
 import {
 	DTEK_REGIONS,
 	DTEK_CACHE_TTL,
@@ -61,29 +67,33 @@ const DisconScheduleSchema = z.object({
 // Helpers
 // -----------------------------------------------------------------------------
 
+const RETRY_ATTEMPTS = 10;
 const RETRY_DELAYS = [5_000, 10_000, 30_000, 60_000]; // 5s, 10s, 30s, 60s (then stays at 60s)
 const PAGE_TIMEOUT = 10_000; // 10s timeout for page navigation and route.fetch
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
-	let lastError: unknown;
-	for (let i = 1; i <= attempts; i++) {
-		try {
-			return await fn();
-		} catch (error) {
-			lastError = error;
-			if (i === attempts) {
-				console.log(`  Attempt ${i}/${attempts} failed: ${error}`);
-				throw error;
-			}
-			const delay = RETRY_DELAYS[Math.min(i - 1, RETRY_DELAYS.length - 1)];
-			console.log(`  Attempt ${i}/${attempts} failed: ${error}`);
-			console.log(`  Waiting ${delay / 1000}s before retry...`);
-			await sleep(delay);
-		}
+/** Region tag plus the URL under test, put in front of every log line of that region */
+function regionLabel(region: DtekRegion): string {
+	return `[${region.toUpperCase()} ${shutdownsUrl(region)}]`;
+}
+
+function shutdownsUrl(region: DtekRegion): string {
+	return `${DTEK_REGION_URLS[region]}/ua/shutdowns`;
+}
+
+/** Playwright errors carry a multi-line call log; the first line is the message */
+function firstLine(error: unknown): string {
+	const message = error instanceof Error ? error.message : String(error);
+	return message.split('\n')[0];
+}
+
+/** Keep the newest `keep` run directories (names sort by time) */
+function pruneRuns(keep: number): void {
+	const runs = readdirSync(RUNS_DIR).sort();
+	for (const dir of runs.slice(0, Math.max(0, runs.length - keep))) {
+		rmSync(`${RUNS_DIR}/${dir}`, { recursive: true, force: true });
 	}
-	throw lastError ?? new Error('unreachable');
 }
 
 /** Extract balanced JSON from text starting after marker */
@@ -310,23 +320,73 @@ function resolveSchedules(
 // Extraction
 // -----------------------------------------------------------------------------
 
+/**
+ * Saves what the page showed when an attempt failed and returns a one-line description
+ * of it, so a log line says more than "locator.waitFor: Timeout exceeded".
+ */
+async function describeFailure(
+	page: Page,
+	runDir: string,
+	region: DtekRegion,
+	attempt: number,
+	httpStatus: number | null
+): Promise<string> {
+	const base = `${runDir}/${region}-attempt${attempt}`;
+	const facts = [`HTTP ${httpStatus ?? 'no response'}`, `at ${page.url()}`];
+	try {
+		facts.push(`title "${await page.title()}"`);
+	} catch {
+		// page may be mid-navigation or crashed
+	}
+	// Block pages (Imperva puts its message in an iframe) say why in their text
+	const texts: string[] = [];
+	for (const frame of page.frames()) {
+		try {
+			texts.push(await frame.locator('body').innerText({ timeout: 1_000 }));
+		} catch {
+			// detached or empty frame
+		}
+	}
+	const text = texts.join(' ').replace(/\s+/g, ' ').trim();
+	if (text) facts.push(`text "${text.length > 200 ? `${text.slice(0, 200)}…` : text}"`);
+	try {
+		await page.screenshot({ path: `${base}.png`, fullPage: true, timeout: 5_000 });
+		facts.push(`screenshot ${base}.png`);
+	} catch (error) {
+		facts.push(`no screenshot (${firstLine(error)})`);
+	}
+	try {
+		writeFileSync(`${base}.html`, await page.content());
+	} catch {
+		// the screenshot is the important part
+	}
+	return facts.join(', ');
+}
+
 async function extractRegion(
 	context: BrowserContext,
-	region: DtekRegion
+	region: DtekRegion,
+	runDir: string,
+	attempt: number
 ): Promise<DtekCachedRegion> {
 	const baseUrl = DTEK_REGION_URLS[region];
-	const url = `${baseUrl}/ua/shutdowns`;
+	const url = shutdownsUrl(region);
 
 	const page = await context.newPage();
 
 	// Intercept response to capture raw HTML before JS modifies/removes script tags
 	let rawHtml: string | null = null;
+	let httpStatus: number | null = null;
 	let routeError: Error | null = null;
 
 	await page.route('**/ua/shutdowns', async (route) => {
 		try {
 			const response = await route.fetch({ timeout: PAGE_TIMEOUT });
+			httpStatus = response.status();
 			rawHtml = await response.text();
+			const block = detectImpervaBlock(httpStatus);
+			if (block) routeError = new ImpervaBlockError(block);
+			// Fulfill even a block page, so the failure screenshot shows it
 			await route.fulfill({ response, body: rawHtml });
 		} catch (error) {
 			routeError = error instanceof Error ? error : new Error(String(error));
@@ -335,68 +395,84 @@ async function extractRegion(
 	});
 
 	try {
-		await page.goto(url, { waitUntil: 'networkidle', timeout: PAGE_TIMEOUT });
-
-		// Re-throw route handler error so retry mechanism can catch it
-		if (routeError) {
-			throw routeError;
+		try {
+			return await readPage(page, context, region, baseUrl, url, () => ({
+				rawHtml,
+				routeError,
+			}));
+		} catch (error) {
+			const details = await describeFailure(page, runDir, region, attempt, httpStatus);
+			const message = `${firstLine(error)} (${details})`;
+			throw error instanceof ImpervaBlockError
+				? new ImpervaBlockError(message)
+				: new Error(message, { cause: error });
 		}
-
-		// Clean up route handler
-		await page.unroute('**/ua/shutdowns');
-
-		// Capture screenshot after page load
-		await page.screenshot({
-			path: `${SCREENSHOTS_DIR}/${region}-${Date.now()}.png`,
-			fullPage: true,
-		});
-
-		// Wait for CSRF token
-		const csrfLocator = page.locator('meta[name="csrf-token"]');
-		await csrfLocator.waitFor({ state: 'attached', timeout: 5_000 });
-		const csrf = await csrfLocator.getAttribute('content');
-		if (!csrf) throw new Error('CSRF token is empty');
-
-		// Parse DisconSchedule from RAW HTML (before JS modified/removed it)
-		if (!rawHtml) throw new Error('Failed to capture raw HTML response');
-		const raw = parseDisconSchedule(rawHtml);
-		const validated = DisconScheduleSchema.parse(raw);
-
-		// Normalize streets (can be array for single-city regions or object for multi-city)
-		const streetsByCity: Record<string, string[]> = Array.isArray(validated.streets)
-			? { [DTEK_REGION_CITY_NAMES[region]]: validated.streets }
-			: (validated.streets as Record<string, string[]>);
-
-		// Filter out invalid street entries (empty, whitespace-only, or placeholder like "*")
-		for (const city of Object.keys(streetsByCity)) {
-			streetsByCity[city] = streetsByCity[city].filter(
-				(street) => street && street.trim() && street.trim() !== '*'
-			);
-		}
-
-		// Extract cookies
-		const cookies = (await context.cookies()).map((c) => `${c.name}=${c.value}`).join('; ');
-
-		// Resolve schedules from fact.data (real-time) and preset.data (static)
-		const presetData = (validated.preset as { data?: unknown })?.data ?? null;
-		const factData = validated.fact.data;
-		const factToday = validated.fact.today;
-		const scheduleData = resolveSchedules(presetData, factData, factToday);
-
-		return {
-			region,
-			baseUrl,
-			csrf,
-			cookies,
-			updateFact: validated.fact.update,
-			cities: Object.keys(streetsByCity),
-			streetsByCity,
-			scheduleData,
-			extractedAt: new Date().toISOString(),
-		};
 	} finally {
 		await page.close();
 	}
+}
+
+async function readPage(
+	page: Page,
+	context: BrowserContext,
+	region: DtekRegion,
+	baseUrl: string,
+	url: string,
+	intercepted: () => { rawHtml: string | null; routeError: Error | null }
+): Promise<DtekCachedRegion> {
+	await page.goto(url, { waitUntil: 'networkidle', timeout: PAGE_TIMEOUT });
+
+	// Re-throw route handler error so retry mechanism can catch it
+	const { routeError } = intercepted();
+	if (routeError) throw routeError;
+
+	// Clean up route handler
+	await page.unroute('**/ua/shutdowns');
+
+	// Wait for CSRF token
+	const csrfLocator = page.locator('meta[name="csrf-token"]');
+	await csrfLocator.waitFor({ state: 'attached', timeout: 5_000 });
+	const csrf = await csrfLocator.getAttribute('content');
+	if (!csrf) throw new Error('CSRF token is empty');
+
+	// Parse DisconSchedule from RAW HTML (before JS modified/removed it)
+	const { rawHtml } = intercepted();
+	if (!rawHtml) throw new Error('Failed to capture raw HTML response');
+	const raw = parseDisconSchedule(rawHtml);
+	const validated = DisconScheduleSchema.parse(raw);
+
+	// Normalize streets (can be array for single-city regions or object for multi-city)
+	const streetsByCity: Record<string, string[]> = Array.isArray(validated.streets)
+		? { [DTEK_REGION_CITY_NAMES[region]]: validated.streets }
+		: (validated.streets as Record<string, string[]>);
+
+	// Filter out invalid street entries (empty, whitespace-only, or placeholder like "*")
+	for (const city of Object.keys(streetsByCity)) {
+		streetsByCity[city] = streetsByCity[city].filter(
+			(street) => street && street.trim() && street.trim() !== '*'
+		);
+	}
+
+	// Extract cookies
+	const cookies = (await context.cookies()).map((c) => `${c.name}=${c.value}`).join('; ');
+
+	// Resolve schedules from fact.data (real-time) and preset.data (static)
+	const presetData = (validated.preset as { data?: unknown })?.data ?? null;
+	const factData = validated.fact.data;
+	const factToday = validated.fact.today;
+	const scheduleData = resolveSchedules(presetData, factData, factToday);
+
+	return {
+		region,
+		baseUrl,
+		csrf,
+		cookies,
+		updateFact: validated.fact.update,
+		cities: Object.keys(streetsByCity),
+		streetsByCity,
+		scheduleData,
+		extractedAt: new Date().toISOString(),
+	};
 }
 
 // -----------------------------------------------------------------------------
@@ -418,47 +494,66 @@ async function main(): Promise<void> {
 		.refine((url) => url.startsWith('redis://') || url.startsWith('rediss://'))
 		.parse(process.env.REDIS_URL);
 
-	console.log(`DTEK Data Refresh (${headed ? 'headed' : 'headless'})`);
-	console.log(`Regions: ${regionsToProcess.join(', ')}\n`);
+	const runDir = `${RUNS_DIR}/${new Date().toISOString().replace(/[:.]/g, '-')}`;
+	mkdirSync(runDir, { recursive: true });
+	pruneRuns(RUNS_TO_KEEP);
 
-	// Create artifacts directories
-	mkdirSync(SCREENSHOTS_DIR, { recursive: true });
-	mkdirSync(VIDEOS_DIR, { recursive: true });
+	console.log(`DTEK Data Refresh (${headed ? 'headed' : 'headless'}), artifacts in ${runDir}`);
+	for (const region of regionsToProcess) console.log(`  ${regionLabel(region)}`);
+	console.log('');
 
 	const redis = new Redis(redisUrl);
 	const browser = await chromium.launch({ headless: !headed });
 	const context = await browser.newContext({
-		userAgent:
-			'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36',
-		recordVideo: { dir: VIDEOS_DIR, size: { width: 1280, height: 720 } },
+		userAgent: userAgentFor(process.platform, browser.version()),
+		recordVideo: { dir: `${runDir}/videos`, size: { width: 1280, height: 720 } },
 	});
 
-	const extractedData: Record<string, DtekCachedRegion> = {};
-
 	try {
-		for (const region of regionsToProcess) {
-			console.log(`${region.toUpperCase()}...`);
-			const data = await withRetry(() => extractRegion(context, region), 10);
-			await redis.set(dtekDataKey(region), encodeRegionData(data), 'EX', DTEK_CACHE_TTL);
-			extractedData[region] = data;
-			console.log(`  OK: ${data.cities.length} cities, updated ${data.updateFact}`);
-		}
+		// Every region gets its own tab and its own retries, all at once: one region
+		// failing neither stops nor delays the others.
+		const results = await Promise.allSettled(
+			regionsToProcess.map(async (region) => {
+				const log = (message: string) => console.log(`${regionLabel(region)} ${message}`);
+				let attempt = 0;
+				const data = await withRetry(
+					() => extractRegion(context, region, runDir, ++attempt),
+					RETRY_ATTEMPTS,
+					RETRY_DELAYS,
+					sleep,
+					log
+				);
+				await redis.set(dtekDataKey(region), encodeRegionData(data), 'EX', DTEK_CACHE_TTL);
+				log(`OK: ${data.cities.length} cities, updated ${data.updateFact}`);
+				return data;
+			})
+		);
+
+		const extracted: Record<string, DtekCachedRegion> = {};
+		const failed: string[] = [];
+		results.forEach((result, i) => {
+			const region = regionsToProcess[i];
+			if (result.status === 'fulfilled') extracted[region] = result.value;
+			else failed.push(`${regionLabel(region)} ${firstLine(result.reason)}`);
+		});
 
 		// Save extracted data to JSON file for debugging/artifacts
+		const dataFile = `${runDir}/extracted-data.json`;
 		writeFileSync(
-			DATA_FILE,
-			JSON.stringify(
-				{
-					extractedAt: new Date().toISOString(),
-					regions: extractedData,
-				},
-				null,
-				2
-			)
+			dataFile,
+			JSON.stringify({ extractedAt: new Date().toISOString(), regions: extracted }, null, 2)
 		);
-		console.log(`\nSaved extracted data to ${DATA_FILE}`);
-		console.log('Done');
+
+		console.log(`\nSaved extracted data to ${dataFile}`);
+		console.log(`Succeeded: ${Object.keys(extracted).join(', ') || 'none'}`);
+		if (failed.length > 0) {
+			console.log(`Failed:\n${failed.map((f) => `  ${f}`).join('\n')}`);
+			process.exitCode = 1;
+		} else {
+			console.log('Done');
+		}
 	} finally {
+		await context.close(); // flushes the videos
 		await browser.close();
 		await redis.quit();
 	}
