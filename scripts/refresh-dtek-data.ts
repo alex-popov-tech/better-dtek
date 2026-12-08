@@ -14,7 +14,7 @@
 import 'dotenv/config';
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { z } from 'zod';
-import { chromium, type BrowserContext, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import Redis from 'ioredis';
 import {
 	ImpervaBlockError,
@@ -35,6 +35,8 @@ const LAST_RUN_FILE = `${ARTIFACTS_DIR}/last-run.json`;
 interface AttemptFailure {
 	reason: string;
 	error: string;
+	/** Imperva answered 403: the IP is blocked, retrying soon only makes it worse */
+	blocked: boolean;
 	screenshot?: string;
 	video?: string;
 }
@@ -85,6 +87,10 @@ const DisconScheduleSchema = z.object({
 
 const RETRY_ATTEMPTS = 10;
 const RETRY_DELAYS = [5_000, 10_000, 30_000, 60_000]; // 5s, 10s, 30s, 60s (then stays at 60s)
+/** Pause between regions, so the visits do not arrive back to back */
+const REGION_GAP_MS = [3_000, 8_000];
+/** Exit code when Imperva blocked any region: the homelab loop backs off longer */
+const EXIT_BLOCKED = 3;
 const PAGE_TIMEOUT = 10_000; // 10s timeout for page navigation and route.fetch
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -381,8 +387,12 @@ async function describeFailure(
 	return facts.join(', ');
 }
 
+/**
+ * One attempt at one region, in a fresh browser context: like a new incognito window,
+ * nothing (cookies, storage, cache) carries over from other regions or attempts.
+ */
 async function extractRegion(
-	context: BrowserContext,
+	browser: Browser,
 	region: DtekRegion,
 	runDir: string,
 	attempt: number,
@@ -391,6 +401,10 @@ async function extractRegion(
 	const baseUrl = DTEK_REGION_URLS[region];
 	const url = shutdownsUrl(region);
 
+	const context = await browser.newContext({
+		userAgent: userAgentFor(process.platform, browser.version()),
+		recordVideo: { dir: `${runDir}/videos`, size: { width: 1280, height: 720 } },
+	});
 	const page = await context.newPage();
 
 	// Intercept response to capture raw HTML before JS modifies/removes script tags
@@ -422,7 +436,11 @@ async function extractRegion(
 				routeError,
 			}));
 		} catch (error) {
-			const failure: AttemptFailure = { reason: firstLine(error), error: '' };
+			const failure: AttemptFailure = {
+				reason: firstLine(error),
+				error: '',
+				blocked: error instanceof ImpervaBlockError,
+			};
 			outcome.failure = failure;
 			const details = await describeFailure(page, runDir, region, attempt, httpStatus, failure);
 			failure.error = `${failure.reason} (${details})`;
@@ -445,6 +463,7 @@ async function extractRegion(
 			}
 		}
 		await video?.delete().catch(() => {});
+		await context.close();
 		if (failure) onFailure(failure);
 	}
 }
@@ -542,21 +561,24 @@ async function main(): Promise<void> {
 
 	const redis = new Redis(redisUrl);
 	const browser = await chromium.launch({ headless: !headed });
-	const context = await browser.newContext({
-		userAgent: userAgentFor(process.platform, browser.version()),
-		recordVideo: { dir: `${runDir}/videos`, size: { width: 1280, height: 720 } },
-	});
 
 	try {
-		// Every region gets its own tab and its own retries, all at once: one region
-		// failing neither stops nor delays the others.
-		const lastFailure: Partial<Record<DtekRegion, AttemptFailure>> = {};
-		const results = await Promise.allSettled(
-			regionsToProcess.map(async (region) => {
-				const log = (message: string) => console.log(`${regionLabel(region)} ${message}`);
-				let attempt = 0;
+		// One region after another, each in its own fresh context with its own retries:
+		// a failing region does not stop the others, and the homelab PC runs one
+		// browser window at a time.
+		const extracted: Record<string, DtekCachedRegion> = {};
+		const summary: RunSummary = { runDir, succeeded: [], failed: [] };
+		for (const [i, region] of regionsToProcess.entries()) {
+			if (i > 0) {
+				const [min, max] = REGION_GAP_MS;
+				await sleep(min + Math.random() * (max - min));
+			}
+			const log = (message: string) => console.log(`${regionLabel(region)} ${message}`);
+			let attempt = 0;
+			let lastFailure: AttemptFailure | undefined;
+			try {
 				const data = await withRetry(
-					() => extractRegion(context, region, runDir, ++attempt, (f) => (lastFailure[region] = f)),
+					() => extractRegion(browser, region, runDir, ++attempt, (f) => (lastFailure = f)),
 					RETRY_ATTEMPTS,
 					RETRY_DELAYS,
 					sleep,
@@ -564,26 +586,19 @@ async function main(): Promise<void> {
 				);
 				await redis.set(dtekDataKey(region), encodeRegionData(data), 'EX', DTEK_CACHE_TTL);
 				log(`OK: ${data.cities.length} cities, updated ${data.updateFact}`);
-				return data;
-			})
-		);
-
-		const extracted: Record<string, DtekCachedRegion> = {};
-		const summary: RunSummary = { runDir, succeeded: [], failed: [] };
-		results.forEach((result, i) => {
-			const region = regionsToProcess[i];
-			if (result.status === 'fulfilled') {
-				extracted[region] = result.value;
+				extracted[region] = data;
 				summary.succeeded.push(region);
-			} else {
+			} catch (error) {
 				// A failure outside an attempt (e.g. the Redis write) has no artifacts
-				const failure = lastFailure[region] ?? {
-					reason: firstLine(result.reason),
-					error: firstLine(result.reason),
+				const failure = lastFailure ?? {
+					reason: firstLine(error),
+					error: firstLine(error),
+					blocked: false,
 				};
 				summary.failed.push({ region, url: shutdownsUrl(region), ...failure });
 			}
-		});
+		}
+
 		const summaryJson = JSON.stringify(summary, null, 2);
 		writeFileSync(`${runDir}/summary.json`, summaryJson);
 		writeFileSync(LAST_RUN_FILE, summaryJson);
@@ -600,12 +615,11 @@ async function main(): Promise<void> {
 		if (summary.failed.length > 0) {
 			const lines = summary.failed.map((f) => `  ${regionLabel(f.region)} ${f.error}`);
 			console.log(`Failed:\n${lines.join('\n')}`);
-			process.exitCode = 1;
+			process.exitCode = summary.failed.some((f) => f.blocked) ? EXIT_BLOCKED : 1;
 		} else {
 			console.log('Done');
 		}
 	} finally {
-		await context.close();
 		// Failed attempts' videos were saved next to their screenshots, the rest deleted
 		rmSync(`${runDir}/videos`, { recursive: true, force: true });
 		await browser.close();

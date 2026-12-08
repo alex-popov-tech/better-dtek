@@ -51,9 +51,13 @@ Stack `dtek-refresh/` in the homelab repo:
   2. `npm ci` (dev dependencies included: Playwright is a devDependency) only when
      `package-lock.json` changed since the last install; then
      `npx playwright install chromium` so a Playwright bump never drifts from its browser.
-  3. `timeout 600 npx tsx scripts/refresh-dtek-data.ts` (all regions).
-  4. Sleep 20 min + random 0–3 min jitter after every run, failed or not
-     (was 60 min after a failure until 2026-12-08: one blocked region then slowed all).
+  3. `timeout 600 npx tsx scripts/refresh-dtek-data.ts` (all regions, one after another,
+     each attempt in a fresh browser context; a failing region does not stop the others).
+  4. Sleep 20 min + random 0–3 min jitter after a run, failed or not, unless Imperva
+     blocked a region (the script exits 3): then 1 h, 2 h, then 4 h for each blocked run
+     in a row, back to 20 min after a run with no block (since 2026-12-09, after the home
+     IP got blocked again on 2026-12-08). The streak and next run time live in the state
+     dir, so a restart (every deploy) does not cut a backoff short.
      Runs are sequential, so they never overlap. The first run starts right after
      container start.
 - Telegram (`alert.cjs`, per-region streaks in the state dir): a message only for a region
