@@ -52,12 +52,15 @@ Stack `dtek-refresh/` in the homelab repo:
      `package-lock.json` changed since the last install; then
      `npx playwright install chromium` so a Playwright bump never drifts from its browser.
   3. `timeout 600 npx tsx scripts/refresh-dtek-data.ts` (all regions).
-  4. Sleep 20 min + random 0–3 min jitter after success; 60 min after a failure.
+  4. Sleep 20 min + random 0–3 min jitter after every run, failed or not
+     (was 60 min after a failure until 2026-12-08: one blocked region then slowed all).
      Runs are sequential, so they never overlap. The first run starts right after
      container start.
 - Telegram: a message on every failed run (with the streak length) and one "recovered"
   message on the next success (changed from "after 3 failures" on 2026-12-04, so a streak
-  is visible while each failure waits 60 min). Same bot as `deploy.sh`.
+  is visible). Since 2026-12-08 it names each failed region, its URL and error, with
+  `ssh … docker exec … cat` commands that fetch the failure's screenshot and video.
+  Same bot as `deploy.sh`.
 - Container: non-root `pwuser`, `shm_size: 1gb`, `mem_limit: 1g`,
   `restart: unless-stopped`, homelab network not needed (no inbound traffic, no Traefik
   labels).

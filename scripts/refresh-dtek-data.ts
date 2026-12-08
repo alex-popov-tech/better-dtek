@@ -28,6 +28,22 @@ import {
 const ARTIFACTS_DIR = 'artifacts';
 const RUNS_DIR = `${ARTIFACTS_DIR}/runs`;
 const RUNS_TO_KEEP = 20;
+/** Summary of the latest run, for the homelab loop's Telegram message */
+const LAST_RUN_FILE = `${ARTIFACTS_DIR}/last-run.json`;
+
+/** What one failed attempt left behind; paths are relative to the repo root */
+interface AttemptFailure {
+	reason: string;
+	error: string;
+	screenshot?: string;
+	video?: string;
+}
+
+interface RunSummary {
+	runDir: string;
+	succeeded: DtekRegion[];
+	failed: Array<{ region: DtekRegion; url: string } & AttemptFailure>;
+}
 import {
 	DTEK_REGIONS,
 	DTEK_CACHE_TTL,
@@ -329,7 +345,8 @@ async function describeFailure(
 	runDir: string,
 	region: DtekRegion,
 	attempt: number,
-	httpStatus: number | null
+	httpStatus: number | null,
+	failure: AttemptFailure
 ): Promise<string> {
 	const base = `${runDir}/${region}-attempt${attempt}`;
 	const facts = [`HTTP ${httpStatus ?? 'no response'}`, `at ${page.url()}`];
@@ -352,6 +369,7 @@ async function describeFailure(
 	try {
 		await page.screenshot({ path: `${base}.png`, fullPage: true, timeout: 5_000 });
 		facts.push(`screenshot ${base}.png`);
+		failure.screenshot = `${base}.png`;
 	} catch (error) {
 		facts.push(`no screenshot (${firstLine(error)})`);
 	}
@@ -367,7 +385,8 @@ async function extractRegion(
 	context: BrowserContext,
 	region: DtekRegion,
 	runDir: string,
-	attempt: number
+	attempt: number,
+	onFailure: (failure: AttemptFailure) => void
 ): Promise<DtekCachedRegion> {
 	const baseUrl = DTEK_REGION_URLS[region];
 	const url = shutdownsUrl(region);
@@ -394,6 +413,8 @@ async function extractRegion(
 		}
 	});
 
+	// A holder, not a `let`: TS would narrow a `let` to null inside `finally`
+	const outcome: { failure: AttemptFailure | null } = { failure: null };
 	try {
 		try {
 			return await readPage(page, context, region, baseUrl, url, () => ({
@@ -401,14 +422,30 @@ async function extractRegion(
 				routeError,
 			}));
 		} catch (error) {
-			const details = await describeFailure(page, runDir, region, attempt, httpStatus);
-			const message = `${firstLine(error)} (${details})`;
+			const failure: AttemptFailure = { reason: firstLine(error), error: '' };
+			outcome.failure = failure;
+			const details = await describeFailure(page, runDir, region, attempt, httpStatus, failure);
+			failure.error = `${failure.reason} (${details})`;
 			throw error instanceof ImpervaBlockError
-				? new ImpervaBlockError(message)
-				: new Error(message, { cause: error });
+				? new ImpervaBlockError(failure.error)
+				: new Error(failure.error, { cause: error });
 		}
 	} finally {
 		await page.close();
+		// Keep the video of a failed attempt under a findable name, drop the rest
+		const video = page.video();
+		const { failure } = outcome;
+		if (video && failure) {
+			const path = `${runDir}/${region}-attempt${attempt}.webm`;
+			try {
+				await video.saveAs(path);
+				failure.video = path;
+			} catch {
+				// the screenshot usually says enough
+			}
+		}
+		await video?.delete().catch(() => {});
+		if (failure) onFailure(failure);
 	}
 }
 
@@ -496,6 +533,7 @@ async function main(): Promise<void> {
 
 	const runDir = `${RUNS_DIR}/${new Date().toISOString().replace(/[:.]/g, '-')}`;
 	mkdirSync(runDir, { recursive: true });
+	rmSync(LAST_RUN_FILE, { force: true });
 	pruneRuns(RUNS_TO_KEEP);
 
 	console.log(`DTEK Data Refresh (${headed ? 'headed' : 'headless'}), artifacts in ${runDir}`);
@@ -512,12 +550,13 @@ async function main(): Promise<void> {
 	try {
 		// Every region gets its own tab and its own retries, all at once: one region
 		// failing neither stops nor delays the others.
+		const lastFailure: Partial<Record<DtekRegion, AttemptFailure>> = {};
 		const results = await Promise.allSettled(
 			regionsToProcess.map(async (region) => {
 				const log = (message: string) => console.log(`${regionLabel(region)} ${message}`);
 				let attempt = 0;
 				const data = await withRetry(
-					() => extractRegion(context, region, runDir, ++attempt),
+					() => extractRegion(context, region, runDir, ++attempt, (f) => (lastFailure[region] = f)),
 					RETRY_ATTEMPTS,
 					RETRY_DELAYS,
 					sleep,
@@ -530,12 +569,24 @@ async function main(): Promise<void> {
 		);
 
 		const extracted: Record<string, DtekCachedRegion> = {};
-		const failed: string[] = [];
+		const summary: RunSummary = { runDir, succeeded: [], failed: [] };
 		results.forEach((result, i) => {
 			const region = regionsToProcess[i];
-			if (result.status === 'fulfilled') extracted[region] = result.value;
-			else failed.push(`${regionLabel(region)} ${firstLine(result.reason)}`);
+			if (result.status === 'fulfilled') {
+				extracted[region] = result.value;
+				summary.succeeded.push(region);
+			} else {
+				// A failure outside an attempt (e.g. the Redis write) has no artifacts
+				const failure = lastFailure[region] ?? {
+					reason: firstLine(result.reason),
+					error: firstLine(result.reason),
+				};
+				summary.failed.push({ region, url: shutdownsUrl(region), ...failure });
+			}
 		});
+		const summaryJson = JSON.stringify(summary, null, 2);
+		writeFileSync(`${runDir}/summary.json`, summaryJson);
+		writeFileSync(LAST_RUN_FILE, summaryJson);
 
 		// Save extracted data to JSON file for debugging/artifacts
 		const dataFile = `${runDir}/extracted-data.json`;
@@ -545,15 +596,18 @@ async function main(): Promise<void> {
 		);
 
 		console.log(`\nSaved extracted data to ${dataFile}`);
-		console.log(`Succeeded: ${Object.keys(extracted).join(', ') || 'none'}`);
-		if (failed.length > 0) {
-			console.log(`Failed:\n${failed.map((f) => `  ${f}`).join('\n')}`);
+		console.log(`Succeeded: ${summary.succeeded.join(', ') || 'none'}`);
+		if (summary.failed.length > 0) {
+			const lines = summary.failed.map((f) => `  ${regionLabel(f.region)} ${f.error}`);
+			console.log(`Failed:\n${lines.join('\n')}`);
 			process.exitCode = 1;
 		} else {
 			console.log('Done');
 		}
 	} finally {
-		await context.close(); // flushes the videos
+		await context.close();
+		// Failed attempts' videos were saved next to their screenshots, the rest deleted
+		rmSync(`${runDir}/videos`, { recursive: true, force: true });
 		await browser.close();
 		await redis.quit();
 	}
