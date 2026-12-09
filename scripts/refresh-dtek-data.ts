@@ -409,15 +409,16 @@ async function extractRegion(
 
 	// Intercept response to capture raw HTML before JS modifies/removes script tags
 	let rawHtml: string | null = null;
-	let httpStatus: number | null = null;
+	// A holder, not a `let`: TS cannot see the route handler's assignment
+	const seen: { status: number | null } = { status: null };
 	let routeError: Error | null = null;
 
 	await page.route('**/ua/shutdowns', async (route) => {
 		try {
 			const response = await route.fetch({ timeout: PAGE_TIMEOUT });
-			httpStatus = response.status();
+			seen.status = response.status();
 			rawHtml = await response.text();
-			const block = detectImpervaBlock(httpStatus);
+			const block = detectImpervaBlock(seen.status);
 			if (block) routeError = new ImpervaBlockError(block);
 			// Fulfill even a block page, so the failure screenshot shows it
 			await route.fulfill({ response, body: rawHtml });
@@ -436,15 +437,23 @@ async function extractRegion(
 				routeError,
 			}));
 		} catch (error) {
+			// The 403 can be known while goto still fails: a block page may never reach
+			// network idle. It is a block either way, and must not be retried.
+			const blockReason =
+				error instanceof ImpervaBlockError
+					? error.message
+					: seen.status !== null
+						? detectImpervaBlock(seen.status)
+						: null;
 			const failure: AttemptFailure = {
-				reason: firstLine(error),
+				reason: blockReason ?? firstLine(error),
 				error: '',
-				blocked: error instanceof ImpervaBlockError,
+				blocked: blockReason !== null,
 			};
 			outcome.failure = failure;
-			const details = await describeFailure(page, runDir, region, attempt, httpStatus, failure);
+			const details = await describeFailure(page, runDir, region, attempt, seen.status, failure);
 			failure.error = `${failure.reason} (${details})`;
-			throw error instanceof ImpervaBlockError
+			throw failure.blocked
 				? new ImpervaBlockError(failure.error)
 				: new Error(failure.error, { cause: error });
 		}
