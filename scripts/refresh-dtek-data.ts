@@ -95,6 +95,14 @@ const PAGE_TIMEOUT = 10_000; // 10s timeout for page navigation and route.fetch
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+// Every log line starts with a UTC timestamp, in the same format as the homelab
+// loop's own lines (2026-12-10T08:01:02Z)
+for (const method of ['log', 'error'] as const) {
+	const write = console[method].bind(console);
+	console[method] = (...args: unknown[]) =>
+		write(`${new Date().toISOString().slice(0, 19)}Z`, ...args);
+}
+
 /** Region tag plus the URL under test, put in front of every log line of that region */
 function regionLabel(region: DtekRegion): string {
 	return `[${region.toUpperCase()} ${shutdownsUrl(region)}]`;
@@ -566,7 +574,6 @@ async function main(): Promise<void> {
 
 	console.log(`DTEK Data Refresh (${headed ? 'headed' : 'headless'}), artifacts in ${runDir}`);
 	for (const region of regionsToProcess) console.log(`  ${regionLabel(region)}`);
-	console.log('');
 
 	const redis = new Redis(redisUrl);
 	const browser = await chromium.launch({ headless: !headed });
@@ -619,11 +626,11 @@ async function main(): Promise<void> {
 			JSON.stringify({ extractedAt: new Date().toISOString(), regions: extracted }, null, 2)
 		);
 
-		console.log(`\nSaved extracted data to ${dataFile}`);
+		console.log(`Saved extracted data to ${dataFile}`);
 		console.log(`Succeeded: ${summary.succeeded.join(', ') || 'none'}`);
 		if (summary.failed.length > 0) {
-			const lines = summary.failed.map((f) => `  ${regionLabel(f.region)} ${f.error}`);
-			console.log(`Failed:\n${lines.join('\n')}`);
+			console.log('Failed:');
+			for (const f of summary.failed) console.log(`  ${regionLabel(f.region)} ${f.error}`);
 			process.exitCode = summary.failed.some((f) => f.blocked) ? EXIT_BLOCKED : 1;
 		} else {
 			console.log('Done');
