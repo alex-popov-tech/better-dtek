@@ -60,12 +60,13 @@ Stack `dtek-refresh/` in the homelab repo:
      dir, so a restart (every deploy) does not cut a backoff short.
      Runs are sequential, so they never overlap. The first run starts right after
      container start.
-- Telegram (`alert.cjs`, per-region streaks in the state dir): a message only for a region
-  that failed 2+ runs in a row (since 2026-12-09; a one-off failure is usually DTEK or
-  Imperva flaking), naming it with its URL, error and `ssh … docker exec … cat` commands
-  that fetch the failure's screenshot and video; repeated every run while it keeps
-  failing, plus one "recovered" line when it works again. A run that dies before writing
-  its summary (timeout, git, npm) is tracked the same way. Same bot as `deploy.sh`.
+- Telegram (`alert.cjs`, per-region streaks in the state dir): sent only when a region
+  fails 2+ runs in a row (a one-off failure is usually DTEK or Imperva flaking) or one
+  that did recovers, but then as a short summary of the whole run (since 2026-12-10):
+  "3/5 succeeded", the regions that worked, and per failed region its URL, "Imperva
+  block" or the error's first line, and an `ssh … docker exec … cat` command for its
+  screenshot (and video, for non-block failures). A run that dies before writing its
+  summary (timeout, git, npm) is tracked the same way. Same bot as `deploy.sh`.
 - Container: non-root `pwuser`, `shm_size: 1gb`, `mem_limit: 1g`,
   `restart: unless-stopped`, homelab network not needed (no inbound traffic, no Traefik
   labels).
