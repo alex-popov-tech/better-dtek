@@ -33,11 +33,30 @@ export class ImpervaBlockError extends Error {
 
 /**
  * Reason when the shutdowns page response is an Imperva block, else null.
- * The block ("Error 15") is served with 403; the JS challenge a fresh visitor gets
- * first is a 200 the browser solves on its own.
+ * The block ("Error 15", edet=15) is served with 403. The hCaptcha page ("Additional
+ * security check is required", edet=12) comes with 200 but no retry passes it, so it
+ * counts as a block too. The JS challenge a fresh visitor gets first (a script from
+ * /_Incapsula_Resource, no edet) is a 200 the browser solves on its own.
  */
-export function detectImpervaBlock(status: number): string | null {
-	return status === 403 ? 'Imperva block (HTTP 403 on the shutdowns page)' : null;
+export function detectImpervaBlock(status: number, html: string): string | null {
+	if (status === 403) return 'Imperva block (HTTP 403 on the shutdowns page)';
+	if (/_Incapsula_Resource\?[^"']*edet=12\b/.test(html))
+		return 'Imperva captcha (security check page)';
+	return null;
+}
+
+/**
+ * Browser launch options. Imperva blocks (edet=15) a browser that carries
+ * Playwright's automation markers: the --enable-automation switch and Blink's
+ * AutomationControlled feature, which also sets navigator.webdriver. Without them the
+ * same browser gets the real page (tested 2026-12-11, bundled Chromium and Chrome).
+ */
+export function launchOptions(headless: boolean) {
+	return {
+		headless,
+		ignoreDefaultArgs: ['--enable-automation'],
+		args: ['--disable-blink-features=AutomationControlled'],
+	};
 }
 
 /**

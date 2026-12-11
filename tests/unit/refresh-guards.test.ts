@@ -6,6 +6,7 @@ import { describe, it, expect, vi } from 'vitest';
 import {
 	userAgentFor,
 	detectImpervaBlock,
+	launchOptions,
 	ImpervaBlockError,
 	withRetry,
 } from '../../scripts/refresh-guards';
@@ -26,12 +27,36 @@ describe('userAgentFor()', () => {
 });
 
 describe('detectImpervaBlock()', () => {
+	const interstitial = (edet: number) =>
+		`<html><body><iframe id="main-iframe" src="/_Incapsula_Resource?SWUDNSAI=31&amp;xinfo=57&amp;incident_id=1-2&amp;edet=${edet}&amp;cinfo=04"></iframe></body></html>`;
+
 	it('treats a 403 document as a block', () => {
-		expect(detectImpervaBlock(403)).toBe('Imperva block (HTTP 403 on the shutdowns page)');
+		expect(detectImpervaBlock(403, interstitial(15))).toBe(
+			'Imperva block (HTTP 403 on the shutdowns page)'
+		);
 	});
 
-	it('does not treat the normal page or the 200 JS challenge as a block', () => {
-		expect(detectImpervaBlock(200)).toBeNull();
+	it('treats the hCaptcha page as a block too: it is served with 200, and retrying cannot pass it', () => {
+		expect(detectImpervaBlock(200, interstitial(12))).toBe('Imperva captcha (security check page)');
+	});
+
+	it('does not treat the normal page or the JS challenge as a block', () => {
+		expect(detectImpervaBlock(200, '<meta name="csrf-token" content="x">')).toBeNull();
+		expect(
+			detectImpervaBlock(
+				200,
+				'<script src="/_Incapsula_Resource?SWJIYLWA=719d34d31c8e3a6e"></script>'
+			)
+		).toBeNull();
+	});
+});
+
+describe('launchOptions()', () => {
+	it('hides the automation markers that get the browser blocked', () => {
+		const options = launchOptions(true);
+		expect(options.headless).toBe(true);
+		expect(options.ignoreDefaultArgs).toContain('--enable-automation');
+		expect(options.args).toContain('--disable-blink-features=AutomationControlled');
 	});
 });
 

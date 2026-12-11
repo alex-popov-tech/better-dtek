@@ -9,16 +9,21 @@
  *   npx tsx scripts/refresh-dtek-data.ts                # Uses .env file
  *   npx tsx scripts/refresh-dtek-data.ts --headed       # Visible browser
  *   npx tsx scripts/refresh-dtek-data.ts --region=kem   # Single region
+ *   npx tsx scripts/refresh-dtek-data.ts --dry-run      # Extract only, no Redis
+ *
+ * --dry-run is for trying another connection (e.g. a phone hotspot): the session it
+ * creates must never reach Redis, or dtek-proxy would replay it from the home IP.
  */
 
 import 'dotenv/config';
 import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { z } from 'zod';
-import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
+import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright';
 import Redis from 'ioredis';
 import {
 	ImpervaBlockError,
 	detectImpervaBlock,
+	launchOptions,
 	userAgentFor,
 	withRetry,
 } from './refresh-guards.js';
@@ -91,7 +96,7 @@ const RETRY_DELAYS = [5_000, 10_000, 30_000, 60_000]; // 5s, 10s, 30s, 60s (then
 const REGION_GAP_MS = [3_000, 8_000];
 /** Exit code when Imperva blocked any region: the homelab loop backs off longer */
 const EXIT_BLOCKED = 3;
-const PAGE_TIMEOUT = 10_000; // 10s timeout for page navigation and route.fetch
+const PAGE_TIMEOUT = 10_000; // 10s timeout for page navigation
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
@@ -415,35 +420,40 @@ async function extractRegion(
 	});
 	const page = await context.newPage();
 
-	// Intercept response to capture raw HTML before JS modifies/removes script tags
-	let rawHtml: string | null = null;
-	// A holder, not a `let`: TS cannot see the route handler's assignment
-	const seen: { status: number | null } = { status: null };
-	let routeError: Error | null = null;
-
-	await page.route('**/ua/shutdowns', async (route) => {
-		try {
-			const response = await route.fetch({ timeout: PAGE_TIMEOUT });
-			seen.status = response.status();
-			rawHtml = await response.text();
-			const block = detectImpervaBlock(seen.status);
-			if (block) routeError = new ImpervaBlockError(block);
-			// Fulfill even a block page, so the failure screenshot shows it
-			await route.fulfill({ response, body: rawHtml });
-		} catch (error) {
-			routeError = error instanceof Error ? error : new Error(String(error));
-			await route.abort('failed');
+	// Chrome loads the page itself and we read the raw HTML (before its JS changes the
+	// DOM) from the browser's own response. Fetching it through Playwright instead
+	// (route.fetch) uses Node's HTTP client, whose non-browser TLS fingerprint Imperva
+	// blocks with Error 15. The latest document response wins: Imperva's JS challenge
+	// reloads the page.
+	// A holder, not `let`s: TS cannot see the listener's assignments
+	const seen: { status: number | null; response: Response | null; html: string } = {
+		status: null,
+		response: null,
+		html: '',
+	};
+	page.on('response', (response) => {
+		const request = response.request();
+		if (request.isNavigationRequest() && request.resourceType() === 'document') {
+			if (new URL(response.url()).pathname === new URL(url).pathname) {
+				seen.status = response.status();
+				seen.response = response;
+			}
 		}
 	});
+	const documentHtml = async (): Promise<string> => {
+		try {
+			seen.html = (await seen.response?.text()) ?? '';
+		} catch {
+			// body gone (e.g. the page navigated on): keep what was read before
+		}
+		return seen.html;
+	};
 
 	// A holder, not a `let`: TS would narrow a `let` to null inside `finally`
 	const outcome: { failure: AttemptFailure | null } = { failure: null };
 	try {
 		try {
-			return await readPage(page, context, region, baseUrl, url, () => ({
-				rawHtml,
-				routeError,
-			}));
+			return await readPage(page, context, region, baseUrl, url, documentHtml, () => seen.status);
 		} catch (error) {
 			// The 403 can be known while goto still fails: a block page may never reach
 			// network idle. It is a block either way, and must not be retried.
@@ -451,7 +461,7 @@ async function extractRegion(
 				error instanceof ImpervaBlockError
 					? error.message
 					: seen.status !== null
-						? detectImpervaBlock(seen.status)
+						? detectImpervaBlock(seen.status, await documentHtml())
 						: null;
 			const failure: AttemptFailure = {
 				reason: blockReason ?? firstLine(error),
@@ -491,16 +501,16 @@ async function readPage(
 	region: DtekRegion,
 	baseUrl: string,
 	url: string,
-	intercepted: () => { rawHtml: string | null; routeError: Error | null }
+	documentHtml: () => Promise<string>,
+	documentStatus: () => number | null
 ): Promise<DtekCachedRegion> {
 	await page.goto(url, { waitUntil: 'networkidle', timeout: PAGE_TIMEOUT });
 
-	// Re-throw route handler error so retry mechanism can catch it
-	const { routeError } = intercepted();
-	if (routeError) throw routeError;
-
-	// Clean up route handler
-	await page.unroute('**/ua/shutdowns');
+	// Raw HTML of the latest shutdowns document, as the server sent it
+	const rawHtml = await documentHtml();
+	const status = documentStatus();
+	const block = status === null ? null : detectImpervaBlock(status, rawHtml);
+	if (block) throw new ImpervaBlockError(block);
 
 	// Wait for CSRF token
 	const csrfLocator = page.locator('meta[name="csrf-token"]');
@@ -509,7 +519,6 @@ async function readPage(
 	if (!csrf) throw new Error('CSRF token is empty');
 
 	// Parse DisconSchedule from RAW HTML (before JS modified/removed it)
-	const { rawHtml } = intercepted();
 	if (!rawHtml) throw new Error('Failed to capture raw HTML response');
 	const raw = parseDisconSchedule(rawHtml);
 	const validated = DisconScheduleSchema.parse(raw);
@@ -556,16 +565,19 @@ async function main(): Promise<void> {
 	// Parse CLI args
 	const args = process.argv.slice(2);
 	const headed = args.includes('--headed');
+	const dryRun = args.includes('--dry-run');
 	const regionArg = args.find((a) => a.startsWith('--region='))?.split('=')[1];
 	const regionsToProcess: DtekRegion[] =
 		regionArg && isDtekRegion(regionArg) ? [regionArg] : [...DTEK_REGIONS];
 
 	// Validate environment
-	const redisUrl = z
-		.string()
-		.min(1, 'REDIS_URL is required')
-		.refine((url) => url.startsWith('redis://') || url.startsWith('rediss://'))
-		.parse(process.env.REDIS_URL);
+	const redisUrl = dryRun
+		? null
+		: z
+				.string()
+				.min(1, 'REDIS_URL is required')
+				.refine((url) => url.startsWith('redis://') || url.startsWith('rediss://'))
+				.parse(process.env.REDIS_URL);
 
 	const runDir = `${RUNS_DIR}/${new Date().toISOString().replace(/[:.]/g, '-')}`;
 	mkdirSync(runDir, { recursive: true });
@@ -575,8 +587,9 @@ async function main(): Promise<void> {
 	console.log(`DTEK Data Refresh (${headed ? 'headed' : 'headless'}), artifacts in ${runDir}`);
 	for (const region of regionsToProcess) console.log(`  ${regionLabel(region)}`);
 
-	const redis = new Redis(redisUrl);
-	const browser = await chromium.launch({ headless: !headed });
+	const redis = redisUrl ? new Redis(redisUrl) : null;
+	if (!redis) console.log('Dry run: nothing is written to Redis');
+	const browser = await chromium.launch(launchOptions(!headed));
 
 	try {
 		// One region after another, each in its own fresh context with its own retries:
@@ -600,7 +613,7 @@ async function main(): Promise<void> {
 					sleep,
 					log
 				);
-				await redis.set(dtekDataKey(region), encodeRegionData(data), 'EX', DTEK_CACHE_TTL);
+				await redis?.set(dtekDataKey(region), encodeRegionData(data), 'EX', DTEK_CACHE_TTL);
 				log(`OK: ${data.cities.length} cities, updated ${data.updateFact}`);
 				extracted[region] = data;
 				summary.succeeded.push(region);
@@ -639,7 +652,7 @@ async function main(): Promise<void> {
 		// Failed attempts' videos were saved next to their screenshots, the rest deleted
 		rmSync(`${runDir}/videos`, { recursive: true, force: true });
 		await browser.close();
-		await redis.quit();
+		await redis?.quit();
 	}
 }
 
