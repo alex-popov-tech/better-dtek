@@ -86,6 +86,13 @@ export interface ScheduleData {
 	/** Day of week for tomorrow: "1" = Monday, "7" = Sunday */
 	tomorrowDayOfWeek: string;
 
+	/**
+	 * Whether today's schedule is DTEK's real one (fact.data) rather than the weekly
+	 * plan (preset.data). Unlike tomorrow, an all-yes fact counts: a day without
+	 * outages is a real answer. Absent in data written before 2026-12-16.
+	 */
+	todayUpdated?: boolean;
+
 	/** Whether tomorrow's schedule has real outage data (not just all-yes placeholder) */
 	tomorrowUpdated: boolean;
 

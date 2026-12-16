@@ -16,7 +16,7 @@
  */
 
 import 'dotenv/config';
-import { mkdirSync, readdirSync, rmSync, writeFileSync } from 'fs';
+import { appendFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs';
 import { z } from 'zod';
 import { chromium, type Browser, type BrowserContext, type Page, type Response } from 'playwright';
 import Redis from 'ioredis';
@@ -27,6 +27,12 @@ import {
 	userAgentFor,
 	withRetry,
 } from './refresh-guards.js';
+import {
+	logLine,
+	parseTrackedGroups,
+	trackSchedules,
+	type TrackState,
+} from './schedule-tracker.js';
 
 // Artifacts: one directory per run, holding the extracted data and, for every failed
 // attempt, a screenshot and the HTML the page showed. Only the newest runs are kept.
@@ -35,6 +41,10 @@ const RUNS_DIR = `${ARTIFACTS_DIR}/runs`;
 const RUNS_TO_KEEP = 20;
 /** Summary of the latest run, for the homelab loop's Telegram message */
 const LAST_RUN_FILE = `${ARTIFACTS_DIR}/last-run.json`;
+// Temporary schedule experiment (see schedule-tracker.ts). Outside RUNS_DIR, so pruning
+// runs keeps them.
+const SCHEDULE_LOG_FILE = `${ARTIFACTS_DIR}/schedule-log.jsonl`;
+const SCHEDULE_STATE_FILE = `${ARTIFACTS_DIR}/schedule-track.json`;
 
 /** What one failed attempt left behind; paths are relative to the repo root */
 interface AttemptFailure {
@@ -50,6 +60,8 @@ interface RunSummary {
 	runDir: string;
 	succeeded: DtekRegion[];
 	failed: Array<{ region: DtekRegion; url: string } & AttemptFailure>;
+	/** Plain-text messages about tracked groups' new or changed schedules */
+	scheduleChanges: string[];
 }
 import {
 	DTEK_REGIONS,
@@ -346,6 +358,7 @@ function resolveSchedules(
 	return {
 		todayDayOfWeek: todayDow,
 		tomorrowDayOfWeek: tomorrowDow,
+		todayUpdated: !!factTodayData,
 		tomorrowUpdated: !!factTomorrowData && !isAllYesSchedule(factTomorrowData),
 		groups,
 	};
@@ -558,6 +571,38 @@ async function readPage(
 }
 
 // -----------------------------------------------------------------------------
+// Schedule experiment
+// -----------------------------------------------------------------------------
+
+/**
+ * Logs this run's schedules and returns messages about the tracked groups' changes.
+ * Never fails the run: the experiment must not cost a refresh.
+ */
+function recordSchedules(extracted: Partial<Record<DtekRegion, DtekCachedRegion>>): string[] {
+	try {
+		const now = new Date();
+		for (const data of Object.values(extracted)) {
+			if (data) appendFileSync(SCHEDULE_LOG_FILE, logLine(data, now) + '\n');
+		}
+		const tracked = parseTrackedGroups(process.env.TRACK_GROUPS, isDtekRegion);
+		if (tracked.length === 0) return [];
+		let state: TrackState = {};
+		try {
+			state = JSON.parse(readFileSync(SCHEDULE_STATE_FILE, 'utf8'));
+		} catch {
+			// first run, or a broken file: start over
+		}
+		const result = trackSchedules(state, tracked, extracted, now);
+		writeFileSync(SCHEDULE_STATE_FILE, JSON.stringify(result.state));
+		for (const m of result.messages) console.log(m);
+		return result.messages;
+	} catch (error) {
+		console.error(`Schedule tracking failed: ${firstLine(error)}`);
+		return [];
+	}
+}
+
+// -----------------------------------------------------------------------------
 // Main
 // -----------------------------------------------------------------------------
 
@@ -596,7 +641,7 @@ async function main(): Promise<void> {
 		// a failing region does not stop the others, and the homelab PC runs one
 		// browser window at a time.
 		const extracted: Record<string, DtekCachedRegion> = {};
-		const summary: RunSummary = { runDir, succeeded: [], failed: [] };
+		const summary: RunSummary = { runDir, succeeded: [], failed: [], scheduleChanges: [] };
 		for (const [i, region] of regionsToProcess.entries()) {
 			if (i > 0) {
 				const [min, max] = REGION_GAP_MS;
@@ -627,6 +672,8 @@ async function main(): Promise<void> {
 				summary.failed.push({ region, url: shutdownsUrl(region), ...failure });
 			}
 		}
+
+		summary.scheduleChanges = recordSchedules(extracted);
 
 		const summaryJson = JSON.stringify(summary, null, 2);
 		writeFileSync(`${runDir}/summary.json`, summaryJson);
