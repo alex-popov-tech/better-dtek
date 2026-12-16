@@ -19,6 +19,11 @@ export const UI_TEXT = {
 	copyLink: 'Копіювати посилання',
 	linkCopied: 'Посилання скопійовано',
 	copyLinkFailed: 'Не вдалося скопіювати посилання',
+
+	// Shared address link
+	shareAddress: 'Поділитися',
+	sharedAddressInvalid: 'Посилання недійсне',
+	sharedAddressHint: 'Перегляд за посиланням',
 	forgetDashboard: 'Прибрати зі списку',
 	dashboardEmpty: 'У цьому дашборді ще немає адрес',
 	goHome: 'На головну',
