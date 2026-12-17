@@ -36,6 +36,11 @@ export interface ScheduleResult {
 	schedules: ProcessedSchedules;
 	/** Whether tomorrow's schedule has real outage data (not just all-yes placeholder) */
 	tomorrowUpdated: boolean;
+	/** Whether today's schedule is DTEK's real one (fact) rather than the weekly plan */
+	todayUpdated: boolean;
+	/** Day-of-week keys ("1"=Monday) the refresh resolved as today and tomorrow; null without data */
+	todayDayOfWeek: string | null;
+	tomorrowDayOfWeek: string | null;
 }
 
 /**

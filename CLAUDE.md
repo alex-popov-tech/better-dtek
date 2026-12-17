@@ -89,6 +89,7 @@ Named, server-stored address lists with a short permanent URL (`/<id>`). Anyone 
 - `GET /api/cities` - List all cities
 - `GET /api/streets?city=` - Streets for a city
 - `GET /api/status?region=&city=&street=[&building=]` - Building statuses with schedules; `building` narrows the response to one building (404 if it is not on the street)
+- `GET /api/a/[code]` - One shared address (the `/a/<code>` link's code) as JSON: group, active outage, today/tomorrow schedule with `fact` (DTEK's published schedule vs the weekly plan)
 - `POST /api/dashboards` - Create a dashboard
 - `GET|PATCH /api/dashboards/[id]` - Read / rename
 - `POST /api/dashboards/[id]/addresses`, `PUT|DELETE /api/dashboards/[id]/addresses/[addressId]` - Edit addresses
