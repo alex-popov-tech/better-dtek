@@ -6,8 +6,10 @@ import { describe, it, expect, vi } from 'vitest';
 import {
 	userAgentFor,
 	detectImpervaBlock,
+	detectMaintenance,
 	launchOptions,
 	ImpervaBlockError,
+	MaintenanceError,
 	withRetry,
 } from '../../scripts/refresh-guards';
 
@@ -51,6 +53,29 @@ describe('detectImpervaBlock()', () => {
 	});
 });
 
+describe('detectMaintenance()', () => {
+	it('recognises the "технічні роботи" stub DTEK shows instead of the page', () => {
+		const stub = `<section class="global-stub">
+    <div>
+        <img src="data:image/png;base64,iVBOR" alt="">
+        <p>Шановні клієнти!<br>
+            Наразі ми проводимо технічні роботи для підвищення надійності сайту.<br>
+            Наша команда намагатиметься зробити все якнайшвидше.<br>
+            Вибачте за незручності.</p>
+    </div>
+</section>`;
+		expect(detectMaintenance(stub)).toBe('DTEK site under maintenance (технічні роботи)');
+	});
+
+	it('does not flag the normal shutdowns page', () => {
+		expect(
+			detectMaintenance(
+				'<meta name="csrf-token" content="x"><script>DisconSchedule.fact = {}</script>'
+			)
+		).toBeNull();
+	});
+});
+
 describe('launchOptions()', () => {
 	it('hides the automation markers that get the browser blocked', () => {
 		const options = launchOptions(true);
@@ -72,6 +97,12 @@ describe('withRetry()', () => {
 	it('stops at once on an Imperva block instead of hammering DTEK', async () => {
 		const fn = vi.fn().mockRejectedValue(new ImpervaBlockError('Imperva block (HTTP 403)'));
 		await expect(withRetry(fn, 10, [1], noSleep)).rejects.toBeInstanceOf(ImpervaBlockError);
+		expect(fn).toHaveBeenCalledTimes(1);
+	});
+
+	it('stops at once on the maintenance stub: it stays for hours, retries only add load', async () => {
+		const fn = vi.fn().mockRejectedValue(new MaintenanceError('DTEK site under maintenance'));
+		await expect(withRetry(fn, 10, [1], noSleep)).rejects.toBeInstanceOf(MaintenanceError);
 		expect(fn).toHaveBeenCalledTimes(1);
 	});
 });

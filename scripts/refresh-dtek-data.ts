@@ -22,7 +22,9 @@ import { chromium, type Browser, type BrowserContext, type Page, type Response }
 import Redis from 'ioredis';
 import {
 	ImpervaBlockError,
+	MaintenanceError,
 	detectImpervaBlock,
+	detectMaintenance,
 	launchOptions,
 	userAgentFor,
 	withRetry,
@@ -52,6 +54,8 @@ interface AttemptFailure {
 	error: string;
 	/** Imperva answered 403: the IP is blocked, retrying soon only makes it worse */
 	blocked: boolean;
+	/** DTEK showed its "технічні роботи" stub: not counted as a failure */
+	maintenance?: boolean;
 	screenshot?: string;
 	video?: string;
 }
@@ -60,6 +64,11 @@ interface RunSummary {
 	runDir: string;
 	succeeded: DtekRegion[];
 	failed: Array<{ region: DtekRegion; url: string } & AttemptFailure>;
+	/**
+	 * Regions showing DTEK's maintenance stub: a warning, not a failure. Their previous
+	 * data stays in Redis (its TTL is extended) until the site is back.
+	 */
+	maintenance: Array<{ region: DtekRegion; url: string; reason: string; screenshot?: string }>;
 	/** Plain-text messages about tracked groups' new or changed schedules */
 	scheduleChanges: string[];
 }
@@ -469,24 +478,33 @@ async function extractRegion(
 			return await readPage(page, context, region, baseUrl, url, documentHtml, () => seen.status);
 		} catch (error) {
 			// The 403 can be known while goto still fails: a block page may never reach
-			// network idle. It is a block either way, and must not be retried.
+			// network idle. It is a block either way, and must not be retried. The same
+			// goes for the maintenance stub.
+			const html = seen.status !== null ? await documentHtml() : '';
 			const blockReason =
 				error instanceof ImpervaBlockError
 					? error.message
 					: seen.status !== null
-						? detectImpervaBlock(seen.status, await documentHtml())
+						? detectImpervaBlock(seen.status, html)
 						: null;
+			const maintenanceReason =
+				blockReason !== null
+					? null
+					: error instanceof MaintenanceError
+						? error.message
+						: (detectMaintenance(html) ?? detectMaintenance(await page.content().catch(() => '')));
 			const failure: AttemptFailure = {
-				reason: blockReason ?? firstLine(error),
+				reason: blockReason ?? maintenanceReason ?? firstLine(error),
 				error: '',
 				blocked: blockReason !== null,
+				maintenance: maintenanceReason !== null,
 			};
 			outcome.failure = failure;
 			const details = await describeFailure(page, runDir, region, attempt, seen.status, failure);
 			failure.error = `${failure.reason} (${details})`;
-			throw failure.blocked
-				? new ImpervaBlockError(failure.error)
-				: new Error(failure.error, { cause: error });
+			if (failure.blocked) throw new ImpervaBlockError(failure.error);
+			if (failure.maintenance) throw new MaintenanceError(failure.error);
+			throw new Error(failure.error, { cause: error });
 		}
 	} finally {
 		await page.close();
@@ -524,6 +542,8 @@ async function readPage(
 	const status = documentStatus();
 	const block = status === null ? null : detectImpervaBlock(status, rawHtml);
 	if (block) throw new ImpervaBlockError(block);
+	const maintenance = detectMaintenance(rawHtml);
+	if (maintenance) throw new MaintenanceError(maintenance);
 
 	// Wait for CSRF token
 	const csrfLocator = page.locator('meta[name="csrf-token"]');
@@ -641,7 +661,13 @@ async function main(): Promise<void> {
 		// a failing region does not stop the others, and the homelab PC runs one
 		// browser window at a time.
 		const extracted: Record<string, DtekCachedRegion> = {};
-		const summary: RunSummary = { runDir, succeeded: [], failed: [], scheduleChanges: [] };
+		const summary: RunSummary = {
+			runDir,
+			succeeded: [],
+			failed: [],
+			maintenance: [],
+			scheduleChanges: [],
+		};
 		for (const [i, region] of regionsToProcess.entries()) {
 			if (i > 0) {
 				const [min, max] = REGION_GAP_MS;
@@ -663,6 +689,23 @@ async function main(): Promise<void> {
 				extracted[region] = data;
 				summary.succeeded.push(region);
 			} catch (error) {
+				if (error instanceof MaintenanceError && lastFailure) {
+					// Keep serving the last good data: without this it would expire
+					// DTEK_CACHE_TTL after the last successful run
+					const kept = await redis
+						?.expire(dtekDataKey(region), DTEK_CACHE_TTL)
+						.catch((e: unknown) => (log(`TTL extension failed: ${firstLine(e)}`), 0));
+					log(
+						`WARNING: site under maintenance, ${!redis ? 'dry run' : kept ? 'keeping the previous data' : 'no previous data in Redis'}`
+					);
+					summary.maintenance.push({
+						region,
+						url: shutdownsUrl(region),
+						reason: lastFailure.reason,
+						screenshot: lastFailure.screenshot,
+					});
+					continue;
+				}
 				// A failure outside an attempt (e.g. the Redis write) has no artifacts
 				const failure = lastFailure ?? {
 					reason: firstLine(error),
@@ -688,6 +731,9 @@ async function main(): Promise<void> {
 
 		console.log(`Saved extracted data to ${dataFile}`);
 		console.log(`Succeeded: ${summary.succeeded.join(', ') || 'none'}`);
+		for (const m of summary.maintenance) {
+			console.log(`Under maintenance (warning, previous data kept): ${regionLabel(m.region)}`);
+		}
 		if (summary.failed.length > 0) {
 			console.log('Failed:');
 			for (const f of summary.failed) console.log(`  ${regionLabel(f.region)} ${f.error}`);

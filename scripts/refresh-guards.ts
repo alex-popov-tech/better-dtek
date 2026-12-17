@@ -46,6 +46,29 @@ export function detectImpervaBlock(status: number, html: string): string | null 
 }
 
 /**
+ * Thrown when DTEK shows its "технічні роботи" stub instead of the shutdowns page.
+ * Not a failure of ours: the region keeps its previous data, and retrying within the
+ * run is pointless (the stub stays for hours).
+ */
+export class MaintenanceError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = 'MaintenanceError';
+	}
+}
+
+/**
+ * Reason when the page is DTEK's maintenance stub, else null. The stub comes with
+ * HTTP 200 and replaces the whole page body with a <section class="global-stub">
+ * ("Наразі ми проводимо технічні роботи…", seen on DNEM 2026-12-16).
+ */
+export function detectMaintenance(html: string): string | null {
+	if (/class="global-stub"/.test(html) || /проводимо\s+технічні\s+роботи/.test(html))
+		return 'DTEK site under maintenance (технічні роботи)';
+	return null;
+}
+
+/**
  * Browser launch options. Imperva blocks (edet=15) a browser that carries
  * Playwright's automation markers: the --enable-automation switch and Blink's
  * AutomationControlled feature, which also sets navigator.webdriver. Without them the
@@ -61,7 +84,7 @@ export function launchOptions(headless: boolean) {
 
 /**
  * Runs fn up to `attempts` times, waiting delays[i] (the last one repeats) between
- * tries. An ImpervaBlockError ends it at once. Progress goes to `log`.
+ * tries. An ImpervaBlockError or MaintenanceError ends it at once. Progress goes to `log`.
  */
 export async function withRetry<T>(
 	fn: () => Promise<T>,
@@ -77,7 +100,8 @@ export async function withRetry<T>(
 		} catch (error) {
 			lastError = error;
 			log(`Attempt ${i}/${attempts} failed: ${error}`);
-			if (error instanceof ImpervaBlockError || i === attempts) throw error;
+			if (error instanceof ImpervaBlockError || error instanceof MaintenanceError || i === attempts)
+				throw error;
 			const delay = delays[Math.min(i - 1, delays.length - 1)];
 			log(`Waiting ${delay / 1000}s before retry...`);
 			await sleep(delay);
