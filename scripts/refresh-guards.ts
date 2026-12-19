@@ -61,10 +61,15 @@ export class MaintenanceError extends Error {
  * Reason when the page is DTEK's maintenance stub, else null. The stub comes with
  * HTTP 200 and replaces the whole page body with a <section class="global-stub">
  * ("Наразі ми проводимо технічні роботи…", seen on DNEM 2026-12-16).
+ *
+ * Only the stub section counts, never the wording: since 2026-12-19 every region's
+ * normal page carries a closable popup ("Ми проводимо технічні роботи, деякі сервіси
+ * тимчасово недоступні…") with the schedules still underneath. A page that has the
+ * DisconSchedule data is never the stub.
  */
 export function detectMaintenance(html: string): string | null {
-	if (/class="global-stub"/.test(html) || /проводимо\s+технічні\s+роботи/.test(html))
-		return 'DTEK site under maintenance (технічні роботи)';
+	if (/DisconSchedule\.(fact|streets)/.test(html)) return null;
+	if (/class="global-stub"/.test(html)) return 'DTEK site under maintenance (технічні роботи)';
 	return null;
 }
 

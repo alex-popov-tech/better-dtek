@@ -67,6 +67,16 @@ describe('detectMaintenance()', () => {
 		expect(detectMaintenance(stub)).toBe('DTEK site under maintenance (технічні роботи)');
 	});
 
+	it('does not flag the normal page that only shows the "технічні роботи" popup', () => {
+		const page = `<div class="modal"><p>Шановні клієнти! Ми проводимо технічні роботи, деякі сервіси тимчасово недоступні.</p></div>
+<meta name="csrf-token" content="x"><script>DisconSchedule.streets = []; DisconSchedule.fact = {}</script>`;
+		expect(detectMaintenance(page)).toBeNull();
+		// the popup wording alone (e.g. the DOM after DTEK's JS dropped the script) is not the stub either
+		expect(
+			detectMaintenance('<p>Ми проводимо технічні роботи, деякі сервіси тимчасово недоступні.</p>')
+		).toBeNull();
+	});
+
 	it('does not flag the normal shutdowns page', () => {
 		expect(
 			detectMaintenance(
