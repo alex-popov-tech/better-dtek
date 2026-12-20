@@ -94,7 +94,7 @@ A 400 or 404 that persists means the address in `secrets.h` is wrong; worth one 
 
 ## Timing
 
-- The service asks DTEK live on each request, behind a 2-minute cache. Polling faster than every 2 minutes gains nothing. **Poll every 120 s.**
+- The service asks DTEK live on each request, behind a 1-minute cache. Polling faster than every minute gains nothing. **Poll every 60 s.**
 - Normal response time is under 1 s; the service retries DTEK internally, so a bad case takes noticeably longer. Use a 20 s HTTP timeout.
 - The service's DTEK session is renewed by a job every ~20 minutes. Occasional 401/503 answers for a few minutes around a failed renewal are normal.
 

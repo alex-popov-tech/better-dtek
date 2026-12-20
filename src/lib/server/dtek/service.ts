@@ -37,7 +37,7 @@ import type { DtekCachedRegion } from '$lib/types/dtek-cache';
 export class DtekService {
 	private readonly regionCode: RegionCode;
 	private readonly statusCache: TtlCache<DtekStatusResponse>;
-	private readonly STATUS_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+	private readonly STATUS_CACHE_TTL_MS = 60 * 1000; // 1 minute
 
 	// Cache processed schedules in memory (no need to re-process on every call)
 	private schedulesCache: ProcessedSchedules | null = null;
@@ -89,7 +89,7 @@ export class DtekService {
 
 	/**
 	 * Get building status for a city + street
-	 * Uses local cache when available (10 minute TTL)
+	 * Uses local cache when available (1 minute TTL)
 	 * Uses CSRF/cookies from KV for authentication
 	 *
 	 * @param city - City name (Ukrainian, e.g., "м. Одеса")
