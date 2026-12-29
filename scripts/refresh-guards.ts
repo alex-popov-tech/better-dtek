@@ -5,6 +5,8 @@
  * Shared with the refresh script (run with tsx), so imports here must stay relative.
  */
 
+import { ZodError } from 'zod';
+
 const OS_TOKENS: Partial<Record<NodeJS.Platform, string>> = {
 	linux: 'X11; Linux x86_64',
 	darwin: 'Macintosh; Intel Mac OS X 10_15_7',
@@ -45,15 +47,21 @@ export function detectImpervaBlock(status: number, html: string): string | null 
 	return null;
 }
 
+/** Why DTEK itself shows no schedules: its site is down, or emergency outages are on */
+export type UnavailableKind = 'maintenance' | 'emergency';
+
 /**
- * Thrown when DTEK shows its "технічні роботи" stub instead of the shutdowns page.
- * Not a failure of ours: the region keeps its previous data, and retrying within the
- * run is pointless (the stub stays for hours).
+ * Thrown when DTEK's page has no schedule data on purpose (see detectMaintenance and
+ * detectEmergency). Not a failure of ours: the region keeps its previous data, and
+ * retrying within the run is pointless (either state lasts for hours).
  */
-export class MaintenanceError extends Error {
-	constructor(message: string) {
+export class ScheduleUnavailableError extends Error {
+	constructor(
+		readonly kind: UnavailableKind,
+		message: string
+	) {
 		super(message);
-		this.name = 'MaintenanceError';
+		this.name = 'ScheduleUnavailableError';
 	}
 }
 
@@ -74,6 +82,36 @@ export function detectMaintenance(html: string): string | null {
 }
 
 /**
+ * Reason when DTEK took the schedules down for emergency outages, else null. The page
+ * is the normal one, but its popup says "введені екстрені відключення… Графіки
+ * відключень при цьому не діють" and DisconSchedule is gone (KEM and KREM, 2026-12-29).
+ *
+ * Takes the HTML as the server sent it: the page's own JS removes DisconSchedule from
+ * the DOM. Only the popup counts, because every page's FAQ mentions emergency outages.
+ */
+export function detectEmergency(rawHtml: string): string | null {
+	if (/DisconSchedule\.(fact|streets)/.test(rawHtml)) return null;
+	const popup = rawHtml.match(/class="m-attention__text"[^>]*>([\s\S]*?)<\/div>/)?.[1] ?? '';
+	const text = popup.replace(/<[^>]+>|&nbsp;/g, ' ').replace(/\s+/g, ' ');
+	if (/введен[оі] екстрені відключення/i.test(text))
+		return 'екстрені відключення, графіки не діють';
+	return null;
+}
+
+/**
+ * One-line message of an error. Playwright's carry a multi-line call log after the first
+ * line; a ZodError's message is pretty-printed JSON, so its issues are listed instead.
+ */
+export function errorSummary(error: unknown): string {
+	if (error instanceof ZodError) {
+		const issues = error.issues.map((i) => `${i.path.join('.') || '(root)'}: ${i.message}`);
+		return `Unexpected page data: ${issues.join('; ')}`;
+	}
+	const message = error instanceof Error ? error.message : String(error);
+	return message.split('\n')[0];
+}
+
+/**
  * Browser launch options. Imperva blocks (edet=15) a browser that carries
  * Playwright's automation markers: the --enable-automation switch and Blink's
  * AutomationControlled feature, which also sets navigator.webdriver. Without them the
@@ -89,7 +127,7 @@ export function launchOptions(headless: boolean) {
 
 /**
  * Runs fn up to `attempts` times, waiting delays[i] (the last one repeats) between
- * tries. An ImpervaBlockError or MaintenanceError ends it at once. Progress goes to `log`.
+ * tries. An ImpervaBlockError or ScheduleUnavailableError ends it at once. Progress goes to `log`.
  */
 export async function withRetry<T>(
 	fn: () => Promise<T>,
@@ -105,7 +143,11 @@ export async function withRetry<T>(
 		} catch (error) {
 			lastError = error;
 			log(`Attempt ${i}/${attempts} failed: ${error}`);
-			if (error instanceof ImpervaBlockError || error instanceof MaintenanceError || i === attempts)
+			if (
+				error instanceof ImpervaBlockError ||
+				error instanceof ScheduleUnavailableError ||
+				i === attempts
+			)
 				throw error;
 			const delay = delays[Math.min(i - 1, delays.length - 1)];
 			log(`Waiting ${delay / 1000}s before retry...`);

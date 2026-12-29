@@ -22,12 +22,15 @@ import { chromium, type Browser, type BrowserContext, type Page, type Response }
 import Redis from 'ioredis';
 import {
 	ImpervaBlockError,
-	MaintenanceError,
+	ScheduleUnavailableError,
+	detectEmergency,
 	detectImpervaBlock,
 	detectMaintenance,
+	errorSummary,
 	launchOptions,
 	userAgentFor,
 	withRetry,
+	type UnavailableKind,
 } from './refresh-guards.js';
 import {
 	logLine,
@@ -54,8 +57,8 @@ interface AttemptFailure {
 	error: string;
 	/** Imperva answered 403: the IP is blocked, retrying soon only makes it worse */
 	blocked: boolean;
-	/** DTEK showed its "технічні роботи" stub: not counted as a failure */
-	maintenance?: boolean;
+	/** DTEK itself shows no schedules: the region is not failed, see RunSummary.maintenance */
+	unavailable?: UnavailableKind;
 	screenshot?: string;
 	video?: string;
 }
@@ -65,10 +68,17 @@ interface RunSummary {
 	succeeded: DtekRegion[];
 	failed: Array<{ region: DtekRegion; url: string } & AttemptFailure>;
 	/**
-	 * Regions showing DTEK's maintenance stub: a warning, not a failure. Their previous
-	 * data stays in Redis (its TTL is extended) until the site is back.
+	 * Regions where DTEK itself shows no schedules (maintenance stub or emergency
+	 * outages): a warning, not a failure. Their previous data stays in Redis (its TTL is
+	 * extended) until the schedules are back.
 	 */
-	maintenance: Array<{ region: DtekRegion; url: string; reason: string; screenshot?: string }>;
+	maintenance: Array<{
+		region: DtekRegion;
+		kind: UnavailableKind;
+		url: string;
+		reason: string;
+		screenshot?: string;
+	}>;
 	/** Plain-text messages about tracked groups' new or changed schedules */
 	scheduleChanges: string[];
 }
@@ -136,12 +146,6 @@ function regionLabel(region: DtekRegion): string {
 
 function shutdownsUrl(region: DtekRegion): string {
 	return `${DTEK_REGION_URLS[region]}/ua/shutdowns`;
-}
-
-/** Playwright errors carry a multi-line call log; the first line is the message */
-function firstLine(error: unknown): string {
-	const message = error instanceof Error ? error.message : String(error);
-	return message.split('\n')[0];
 }
 
 /** Keep the newest `keep` run directories (names sort by time) */
@@ -412,7 +416,7 @@ async function describeFailure(
 		facts.push(`screenshot ${base}.png`);
 		failure.screenshot = `${base}.png`;
 	} catch (error) {
-		facts.push(`no screenshot (${firstLine(error)})`);
+		facts.push(`no screenshot (${errorSummary(error)})`);
 	}
 	try {
 		writeFileSync(`${base}.html`, await page.content());
@@ -479,7 +483,7 @@ async function extractRegion(
 		} catch (error) {
 			// The 403 can be known while goto still fails: a block page may never reach
 			// network idle. It is a block either way, and must not be retried. The same
-			// goes for the maintenance stub.
+			// goes for the maintenance stub and emergency outages.
 			const html = seen.status !== null ? await documentHtml() : '';
 			const blockReason =
 				error instanceof ImpervaBlockError
@@ -487,27 +491,33 @@ async function extractRegion(
 					: seen.status !== null
 						? detectImpervaBlock(seen.status, html)
 						: null;
-			const maintenanceReason =
-				blockReason !== null
-					? null
-					: error instanceof MaintenanceError
-						? error.message
-						: (detectMaintenance(html) ?? detectMaintenance(await page.content().catch(() => '')));
+			let unavailable: ScheduleUnavailableError | null = null;
+			if (blockReason === null) {
+				if (error instanceof ScheduleUnavailableError) unavailable = error;
+				else {
+					const maintenance =
+						detectMaintenance(html) ?? detectMaintenance(await page.content().catch(() => ''));
+					const emergency = detectEmergency(html);
+					if (maintenance) unavailable = new ScheduleUnavailableError('maintenance', maintenance);
+					else if (emergency) unavailable = new ScheduleUnavailableError('emergency', emergency);
+				}
+			}
 			const failure: AttemptFailure = {
-				reason: blockReason ?? maintenanceReason ?? firstLine(error),
+				reason: blockReason ?? unavailable?.message ?? errorSummary(error),
 				error: '',
 				blocked: blockReason !== null,
-				maintenance: maintenanceReason !== null,
+				unavailable: unavailable?.kind,
 			};
 			outcome.failure = failure;
 			const details = await describeFailure(page, runDir, region, attempt, seen.status, failure);
 			failure.error = `${failure.reason} (${details})`;
 			if (failure.blocked) throw new ImpervaBlockError(failure.error);
-			if (failure.maintenance) throw new MaintenanceError(failure.error);
+			if (unavailable) throw new ScheduleUnavailableError(unavailable.kind, failure.error);
 			throw new Error(failure.error, { cause: error });
 		}
 	} finally {
-		await page.close();
+		// These fail when the browser died; that must not hide the attempt's own error
+		await page.close().catch(() => {});
 		// Keep the video of a failed attempt under a findable name, drop the rest
 		const video = page.video();
 		const { failure } = outcome;
@@ -521,7 +531,7 @@ async function extractRegion(
 			}
 		}
 		await video?.delete().catch(() => {});
-		await context.close();
+		await context.close().catch(() => {});
 		if (failure) onFailure(failure);
 	}
 }
@@ -543,7 +553,9 @@ async function readPage(
 	const block = status === null ? null : detectImpervaBlock(status, rawHtml);
 	if (block) throw new ImpervaBlockError(block);
 	const maintenance = detectMaintenance(rawHtml);
-	if (maintenance) throw new MaintenanceError(maintenance);
+	if (maintenance) throw new ScheduleUnavailableError('maintenance', maintenance);
+	const emergency = detectEmergency(rawHtml);
+	if (emergency) throw new ScheduleUnavailableError('emergency', emergency);
 
 	// Wait for CSRF token
 	const csrfLocator = page.locator('meta[name="csrf-token"]');
@@ -617,7 +629,7 @@ function recordSchedules(extracted: Partial<Record<DtekRegion, DtekCachedRegion>
 		for (const m of result.messages) console.log(m);
 		return result.messages;
 	} catch (error) {
-		console.error(`Schedule tracking failed: ${firstLine(error)}`);
+		console.error(`Schedule tracking failed: ${errorSummary(error)}`);
 		return [];
 	}
 }
@@ -654,7 +666,15 @@ async function main(): Promise<void> {
 
 	const redis = redisUrl ? new Redis(redisUrl) : null;
 	if (!redis) console.log('Dry run: nothing is written to Redis');
-	const browser = await chromium.launch(launchOptions(!headed));
+	let browser = await chromium.launch(launchOptions(!headed));
+	// A browser that died (crash, OOM) would fail every attempt left in the run
+	const liveBrowser = async (): Promise<Browser> => {
+		if (!browser.isConnected()) {
+			console.log('Browser is gone, launching a new one');
+			browser = await chromium.launch(launchOptions(!headed));
+		}
+		return browser;
+	};
 
 	try {
 		// One region after another, each in its own fresh context with its own retries:
@@ -678,7 +698,8 @@ async function main(): Promise<void> {
 			let lastFailure: AttemptFailure | undefined;
 			try {
 				const data = await withRetry(
-					() => extractRegion(browser, region, runDir, ++attempt, (f) => (lastFailure = f)),
+					async () =>
+						extractRegion(await liveBrowser(), region, runDir, ++attempt, (f) => (lastFailure = f)),
 					RETRY_ATTEMPTS,
 					RETRY_DELAYS,
 					sleep,
@@ -689,17 +710,18 @@ async function main(): Promise<void> {
 				extracted[region] = data;
 				summary.succeeded.push(region);
 			} catch (error) {
-				if (error instanceof MaintenanceError && lastFailure) {
+				if (error instanceof ScheduleUnavailableError && lastFailure) {
 					// Keep serving the last good data: without this it would expire
 					// DTEK_CACHE_TTL after the last successful run
 					const kept = await redis
 						?.expire(dtekDataKey(region), DTEK_CACHE_TTL)
-						.catch((e: unknown) => (log(`TTL extension failed: ${firstLine(e)}`), 0));
+						.catch((e: unknown) => (log(`TTL extension failed: ${errorSummary(e)}`), 0));
 					log(
-						`WARNING: site under maintenance, ${!redis ? 'dry run' : kept ? 'keeping the previous data' : 'no previous data in Redis'}`
+						`WARNING: ${lastFailure.reason}, ${!redis ? 'dry run' : kept ? 'keeping the previous data' : 'no previous data in Redis'}`
 					);
 					summary.maintenance.push({
 						region,
+						kind: error.kind,
 						url: shutdownsUrl(region),
 						reason: lastFailure.reason,
 						screenshot: lastFailure.screenshot,
@@ -708,8 +730,8 @@ async function main(): Promise<void> {
 				}
 				// A failure outside an attempt (e.g. the Redis write) has no artifacts
 				const failure = lastFailure ?? {
-					reason: firstLine(error),
-					error: firstLine(error),
+					reason: errorSummary(error),
+					error: errorSummary(error),
 					blocked: false,
 				};
 				summary.failed.push({ region, url: shutdownsUrl(region), ...failure });
@@ -732,7 +754,9 @@ async function main(): Promise<void> {
 		console.log(`Saved extracted data to ${dataFile}`);
 		console.log(`Succeeded: ${summary.succeeded.join(', ') || 'none'}`);
 		for (const m of summary.maintenance) {
-			console.log(`Under maintenance (warning, previous data kept): ${regionLabel(m.region)}`);
+			console.log(
+				`No schedules on DTEK (warning, previous data kept): ${regionLabel(m.region)} ${m.reason}`
+			);
 		}
 		if (summary.failed.length > 0) {
 			console.log('Failed:');
@@ -748,6 +772,14 @@ async function main(): Promise<void> {
 		await redis?.quit();
 	}
 }
+
+// The homelab loop's `timeout` sends SIGTERM. Playwright only closes the browser on it,
+// so without this the script would go on for minutes without one, overlap the next run
+// and overwrite its summary.
+process.on('SIGTERM', () => {
+	console.error('Stopped by SIGTERM');
+	process.exit(143);
+});
 
 main().catch((error) => {
 	console.error(`FATAL: ${error}`);

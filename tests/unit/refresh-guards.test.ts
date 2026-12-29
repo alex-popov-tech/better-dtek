@@ -3,13 +3,16 @@
  */
 
 import { describe, it, expect, vi } from 'vitest';
+import { z } from 'zod';
 import {
 	userAgentFor,
 	detectImpervaBlock,
 	detectMaintenance,
+	detectEmergency,
+	errorSummary,
 	launchOptions,
 	ImpervaBlockError,
-	MaintenanceError,
+	ScheduleUnavailableError,
 	withRetry,
 } from '../../scripts/refresh-guards';
 
@@ -86,6 +89,44 @@ describe('detectMaintenance()', () => {
 	});
 });
 
+describe('detectEmergency()', () => {
+	// Popup markup as served 2026-12-29; the <strong> placement differs per region
+	const popup = (text: string) =>
+		`<meta name="csrf-token" content="x"><div class="m-attention__body"><div class="m-attention__text">${text}</div></div>`;
+	const KEM =
+		'<p>За наказом НЕК Укренерго введені <strong>екстрені відключення електроенергії</strong>.\u00a0</p>\n<p>Графіки відключень при цьому не діють.</p>';
+	const KREM =
+		'<p>За наказом НЕК Укренерго введені<strong> екстрені відключення</strong> <strong>електроенергії</strong>.<br />Графіки відключень при цьому не діють.</p>';
+
+	it('recognises the popup shown while the schedules are taken down', () => {
+		expect(detectEmergency(popup(KEM))).toBe('екстрені відключення, графіки не діють');
+		expect(detectEmergency(popup(KREM))).toBe('екстрені відключення, графіки не діють');
+	});
+
+	it('uses the schedules when the page still has them', () => {
+		expect(detectEmergency(`${popup(KEM)}<script>DisconSchedule.fact = {}</script>`)).toBeNull();
+	});
+
+	it("ignores the FAQ's mention of emergency outages and other popups", () => {
+		const faq = '<div class="accordion__content">НЕК Укренерго: введені екстрені відключення</div>';
+		expect(detectEmergency(popup('Ми проводимо технічні роботи') + faq)).toBeNull();
+		expect(detectEmergency('')).toBeNull();
+	});
+});
+
+describe('errorSummary()', () => {
+	it('names what is wrong with the page data instead of the "[" a ZodError starts with', () => {
+		const { error } = z.object({ fact: z.object({}) }).safeParse({ fact: null });
+		expect(errorSummary(error)).toMatch(/^Unexpected page data: fact: .+/);
+	});
+
+	it("keeps only the first line of Playwright's errors", () => {
+		expect(errorSummary(new Error('page.goto: Timeout\nCall log:\n - x'))).toBe(
+			'page.goto: Timeout'
+		);
+	});
+});
+
 describe('launchOptions()', () => {
 	it('hides the automation markers that get the browser blocked', () => {
 		const options = launchOptions(true);
@@ -111,8 +152,8 @@ describe('withRetry()', () => {
 	});
 
 	it('stops at once on the maintenance stub: it stays for hours, retries only add load', async () => {
-		const fn = vi.fn().mockRejectedValue(new MaintenanceError('DTEK site under maintenance'));
-		await expect(withRetry(fn, 10, [1], noSleep)).rejects.toBeInstanceOf(MaintenanceError);
+		const fn = vi.fn().mockRejectedValue(new ScheduleUnavailableError('maintenance', 'DTEK down'));
+		await expect(withRetry(fn, 10, [1], noSleep)).rejects.toBeInstanceOf(ScheduleUnavailableError);
 		expect(fn).toHaveBeenCalledTimes(1);
 	});
 });
